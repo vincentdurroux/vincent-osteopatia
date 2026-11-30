@@ -548,8 +548,20 @@ export async function getTodayAppointmentsFromSupabase(opts: {
       const startDate = new Date(startRaw);
       if (isNaN(startDate.getTime())) continue;
 
-      const evDateStr = getZonedDateString(startDate, timeZone);
-      if (evDateStr !== todayStr) continue;
+      const evStartStr = getZonedDateString(startDate, timeZone);
+      let occursToday = evStartStr === todayStr;
+      let isMultiDaySpan = false;
+      if (!occursToday && endRaw) {
+        const endDate = new Date(endRaw);
+        if (!isNaN(endDate.getTime()) && endDate.getTime() > startDate.getTime()) {
+          const evEndStr = getZonedDateString(new Date(endDate.getTime() - 1000), timeZone);
+          if (evStartStr <= todayStr && evEndStr >= todayStr) {
+            occursToday = true;
+            isMultiDaySpan = true;
+          }
+        }
+      }
+      if (!occursToday) continue;
 
       const rawDesc = String(row.description || row.notes || row.note || '');
       let eventType: string | undefined = row.eventType || row.event_type || row.type;
@@ -561,11 +573,16 @@ export async function getTodayAppointmentsFromSupabase(opts: {
         }
       }
 
-      const summaryStr = String(row.summary || row.title || row.intitule || '').trim();
+      const rawSummary = String(row.summary || row.title || row.intitule || '');
+      const summaryStr = rawSummary
+        .replace(/\[(?:eventType|type|gcalId|gcal_id|clientName|client_name):[^\]]*\]/gi, '')
+        .trim();
       const rawClientId = row.clientId || row.client_id || row.clientid || row.patient_id || '';
+      const metaClientNameMatch = rawDesc.match(/\[clientName:([^\]]+)\]/i);
+      const metaClientName = metaClientNameMatch?.[1]?.trim();
 
       if (!eventType) {
-        if (rawClientId) {
+        if (rawClientId || metaClientName) {
           eventType = 'appointment';
         } else if (!summaryStr || GENERIC_APPOINTMENT_SUMMARIES.has(summaryStr.toLowerCase())) {
           eventType = 'appointment';
@@ -574,19 +591,21 @@ export async function getTodayAppointmentsFromSupabase(opts: {
         }
       }
 
-      const metaClientNameMatch = rawDesc.match(/\[clientName:([^\]]+)\]/i);
-      const metaClientName = metaClientNameMatch?.[1]?.trim();
-
       const cleanDesc = rawDesc
-        .replace(/\[eventType:[a-z]+\]/gi, '')
-        .replace(/\[type:[a-z]+\]/gi, '')
-        .replace(/\[gcalId:[^\]]+\]/gi, '')
-        .replace(/\[clientName:[^\]]+\]/gi, '')
+        .replace(/\[(?:eventType|type|gcalId|gcal_id|clientName|client_name):[^\]]*\]/gi, '')
+        .replace(/[ \t]*\n[ \t]*/g, '\n')
+        .replace(/\n{2,}/g, '\n')
         .trim();
 
       const startFmt = formatTimeInZone(startRaw, timeZone);
       const endFmt = endRaw ? formatTimeInZone(endRaw, timeZone) : '';
-      const timeRange = endFmt ? `${startFmt} - ${endFmt}` : startFmt;
+      const allDayLabel =
+        opts.language === 'es' ? 'Todo el día' : opts.language === 'en' ? 'All day' : 'Journée entière';
+      const timeRange = isMultiDaySpan
+        ? allDayLabel
+        : endFmt
+        ? `${startFmt} - ${endFmt}`
+        : startFmt;
 
       if (eventType !== 'appointment') {
         if (!includeBlocked) continue;
@@ -877,7 +896,7 @@ export async function sendNotificationNow(
 
   const patientCount = appointments.filter((a) => a.eventType !== 'blocked').length;
 
-  if (appointments.length === 0 || (options?.enforceTimeWindow && patientCount === 0)) {
+  if (appointments.length === 0) {
     if (options?.enforceTimeWindow) {
       await saveRawNotificationConfig({
         ...cfg,
@@ -915,17 +934,29 @@ export async function sendNotificationNow(
   return { ok: true, action: 'sent', count: patientCount || appointments.length };
 }
 
-export async function checkCloudCronStatus(): Promise<{ installed: boolean }> {
-  if (!supabase) return { installed: false };
+export const CLOUD_CRON_SCRIPT_VERSION = 2;
+
+export async function checkCloudCronStatus(): Promise<{
+  installed: boolean;
+  version: number;
+  needsUpdate: boolean;
+}> {
+  if (!supabase) return { installed: false, version: 0, needsUpdate: false };
   try {
     const { data, error } = await supabase.rpc('check_morning_cron_status');
     if (!error && data && typeof data === 'object' && 'installed' in data) {
-      return { installed: Boolean((data as any).installed) };
+      const installed = Boolean((data as any).installed);
+      const version = Number((data as any).version || (installed ? 1 : 0));
+      return {
+        installed,
+        version,
+        needsUpdate: installed && version < CLOUD_CRON_SCRIPT_VERSION,
+      };
     }
   } catch {
     // RPC not installed yet
   }
-  return { installed: false };
+  return { installed: false, version: 0, needsUpdate: false };
 }
 
 export const SUPABASE_CRON_SQL_SETUP = `-- ==============================================================================
@@ -977,6 +1008,7 @@ DECLARE
   v_clean_desc text;
   v_summary text;
   v_client_id text;
+  v_meta_client_name text;
   v_client_name text;
   v_phone text;
   v_has_bono boolean;
@@ -986,12 +1018,15 @@ DECLARE
   v_is_appt boolean;
   v_patient_count int := 0;
   v_blocked_count int := 0;
+  v_total_count int := 0;
   v_lines text[] := ARRAY[]::text[];
   v_msg text;
   v_header text;
   v_subheader text;
+  v_patient_part text := '';
   v_blocked_part text := '';
   v_blocked_prefix text;
+  v_all_day_label text;
   v_slot_title text;
   v_footer text;
   v_bono_label text;
@@ -1049,40 +1084,60 @@ BEGIN
 
   IF v_lang = 'es' THEN
     v_blocked_prefix := 'Bloqueado';
+    v_all_day_label := 'Todo el día';
   ELSIF v_lang = 'en' THEN
     v_blocked_prefix := 'Blocked slot';
+    v_all_day_label := 'All day';
   ELSE
     v_blocked_prefix := 'Créneau bloqué';
+    v_all_day_label := 'Journée entière';
   END IF;
 
-  -- Parcourir les rendez-vous et créneaux bloqués du jour
+  -- Parcourir les rendez-vous et créneaux bloqués du jour (y compris sur plusieurs jours)
   FOR v_ev IN
     SELECT to_jsonb(e) AS jb, e.start AS start_ts, e."end" AS end_ts
     FROM public.calendar_events e
     WHERE e.id <> '00000000-0000-4000-8000-743567000001'
       AND COALESCE(e.summary, '') <> '__SYS_TELEGRAM_CONFIG__'
       AND e.start IS NOT NULL
-      AND to_char(e.start AT TIME ZONE v_tz, 'YYYY-MM-DD') = v_today_str
+      AND (
+        to_char(e.start AT TIME ZONE v_tz, 'YYYY-MM-DD') = v_today_str
+        OR (
+          e."end" IS NOT NULL
+          AND e."end" > e.start
+          AND to_char(e.start AT TIME ZONE v_tz, 'YYYY-MM-DD') <= v_today_str
+          AND to_char((e."end" - interval '1 second') AT TIME ZONE v_tz, 'YYYY-MM-DD') >= v_today_str
+        )
+      )
     ORDER BY e.start ASC
   LOOP
     v_desc := COALESCE(v_ev.jb->>'description', v_ev.jb->>'notes', '');
     v_summary := BTRIM(COALESCE(v_ev.jb->>'summary', v_ev.jb->>'title', ''));
     v_client_id := BTRIM(COALESCE(NULLIF(v_ev.jb->>'client_id', ''), NULLIF(v_ev.jb->>'clientId', ''), ''));
+    v_meta_client_name := BTRIM(COALESCE((regexp_match(v_desc, '\\[clientName:([^\\]]+)\\]', 'i'))[1], ''));
+
+    -- Supprimer toutes les balises techniques ([eventType:...], [type:...], [gcalId:...], [clientName:...])
+    v_clean_desc := regexp_replace(v_desc, '\\[(eventType|type|gcalId|gcal_id|clientName|client_name):[^\\]]*\\]', '', 'gi');
+    v_clean_desc := BTRIM(regexp_replace(v_clean_desc, E'[ \\t]*\\n[ \\t]*', E'\\n', 'g'));
+    v_clean_desc := BTRIM(regexp_replace(v_clean_desc, E'\\n{2,}', E'\\n', 'g'));
+    v_summary := BTRIM(regexp_replace(v_summary, '\\[(eventType|type|gcalId|gcal_id|clientName|client_name):[^\\]]*\\]', '', 'gi'));
 
     v_is_appt := false;
-    IF v_desc ~* '\\[eventType:blocked\\]' OR v_desc ~* '\\[type:blocked\\]' OR COALESCE(v_ev.jb->>'eventType', v_ev.jb->>'event_type', '') = 'blocked' THEN
+    IF v_desc ~* '\\[eventType:blocked\\]' OR v_desc ~* '\\[type:blocked\\]' OR lower(COALESCE(v_ev.jb->>'eventType', v_ev.jb->>'event_type', '')) = 'blocked' THEN
       v_is_appt := false;
-    ELSIF v_desc ~* '\\[eventType:appointment\\]' OR v_desc ~* '\\[type:appointment\\]' OR COALESCE(v_ev.jb->>'eventType', v_ev.jb->>'event_type', '') = 'appointment' THEN
+    ELSIF v_desc ~* '\\[eventType:appointment\\]' OR v_desc ~* '\\[type:appointment\\]' OR lower(COALESCE(v_ev.jb->>'eventType', v_ev.jb->>'event_type', '')) = 'appointment' THEN
       v_is_appt := true;
-    ELSIF v_client_id <> '' OR v_summary = '' OR lower(v_summary) IN ('rdv patient', 'rendez-vous', 'cita', 'appointment', 'sesión de osteopatía', 'séance d''ostéopathie', 'osteopathy session') THEN
+    ELSIF v_client_id <> '' OR v_meta_client_name <> '' OR v_summary = '' OR lower(v_summary) IN ('rdv patient', 'rendez-vous', 'cita', 'appointment', 'sesión de osteopatía', 'séance d''ostéopathie', 'osteopathy session') THEN
       v_is_appt := true;
     END IF;
 
-    v_clean_desc := BTRIM(regexp_replace(regexp_replace(v_desc, '\\[eventType:[a-zA-Z]+\\]', '', 'gi'), '\\[type:[a-zA-Z]+\\]', '', 'gi'));
-
-    v_time_range := to_char(v_ev.start_ts AT TIME ZONE v_tz, 'HH24:MI');
-    IF v_ev.end_ts IS NOT NULL THEN
-      v_time_range := v_time_range || ' - ' || to_char(v_ev.end_ts AT TIME ZONE v_tz, 'HH24:MI');
+    IF to_char(v_ev.start_ts AT TIME ZONE v_tz, 'YYYY-MM-DD') <> v_today_str THEN
+      v_time_range := v_all_day_label;
+    ELSE
+      v_time_range := to_char(v_ev.start_ts AT TIME ZONE v_tz, 'HH24:MI');
+      IF v_ev.end_ts IS NOT NULL THEN
+        v_time_range := v_time_range || ' - ' || to_char(v_ev.end_ts AT TIME ZONE v_tz, 'HH24:MI');
+      END IF;
     END IF;
 
     IF NOT v_is_appt THEN
@@ -1110,7 +1165,12 @@ BEGIN
     IF v_client_jb IS NULL THEN
       SELECT to_jsonb(c) INTO v_client_jb
       FROM public.clients c
-      WHERE lower(BTRIM(COALESCE(c.name, ''))) = lower(BTRIM(COALESCE(NULLIF(v_ev.jb->>'client_name', ''), NULLIF(v_ev.jb->>'clientName', ''), v_summary)))
+      WHERE lower(BTRIM(COALESCE(c.name, ''))) = lower(BTRIM(COALESCE(
+        NULLIF(v_ev.jb->>'client_name', ''),
+        NULLIF(v_ev.jb->>'clientName', ''),
+        NULLIF(v_meta_client_name, ''),
+        v_summary
+      )))
       LIMIT 1;
     END IF;
 
@@ -1118,6 +1178,7 @@ BEGIN
       NULLIF(v_client_jb->>'name', ''),
       NULLIF(v_ev.jb->>'client_name', ''),
       NULLIF(v_ev.jb->>'clientName', ''),
+      NULLIF(v_meta_client_name, ''),
       NULLIF(v_summary, ''),
       'Patient'
     ));
@@ -1157,7 +1218,9 @@ BEGIN
     v_lines := array_append(v_lines, '');
   END LOOP;
 
-  IF v_patient_count = 0 THEN
+  v_total_count := v_patient_count + v_blocked_count;
+
+  IF v_total_count = 0 THEN
     v_cfg := v_cfg || jsonb_build_object(
       'lastSentDate', v_today_str,
       'lastSentAt', to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
@@ -1174,26 +1237,40 @@ BEGIN
 
   v_header := '🦴 <b>Vincent Osteopatía</b> — <b>' || v_date_display || '</b>';
   IF v_lang = 'es' THEN
-    v_subheader := '👥 <b>' || v_patient_count::text || CASE WHEN v_patient_count > 1 THEN ' pacientes programados hoy' ELSE ' paciente programado hoy' END || '</b>';
+    IF v_patient_count > 0 THEN
+      v_patient_part := '👥 <b>' || v_patient_count::text || CASE WHEN v_patient_count > 1 THEN ' pacientes programados hoy' ELSE ' paciente programado hoy' END || '</b>';
+    END IF;
     IF v_blocked_count > 0 THEN
-      v_blocked_part := ' • 🔒 <b>' || v_blocked_count::text || CASE WHEN v_blocked_count > 1 THEN ' horarios bloqueados' ELSE ' horario bloqueado' END || '</b>';
+      v_blocked_part := '🔒 <b>' || v_blocked_count::text || CASE WHEN v_blocked_count > 1 THEN ' horarios bloqueados' ELSE ' horario bloqueado' END || '</b>';
     END IF;
     v_footer := '¡Buen día de consultas! ✨';
   ELSIF v_lang = 'en' THEN
-    v_subheader := '👥 <b>' || v_patient_count::text || CASE WHEN v_patient_count > 1 THEN ' patients scheduled today' ELSE ' patient scheduled today' END || '</b>';
+    IF v_patient_count > 0 THEN
+      v_patient_part := '👥 <b>' || v_patient_count::text || CASE WHEN v_patient_count > 1 THEN ' patients scheduled today' ELSE ' patient scheduled today' END || '</b>';
+    END IF;
     IF v_blocked_count > 0 THEN
-      v_blocked_part := ' • 🔒 <b>' || v_blocked_count::text || CASE WHEN v_blocked_count > 1 THEN ' blocked slots' ELSE ' blocked slot' END || '</b>';
+      v_blocked_part := '🔒 <b>' || v_blocked_count::text || CASE WHEN v_blocked_count > 1 THEN ' blocked slots' ELSE ' blocked slot' END || '</b>';
     END IF;
     v_footer := 'Have a great day of consultations! ✨';
   ELSE
-    v_subheader := '👥 <b>' || v_patient_count::text || CASE WHEN v_patient_count > 1 THEN ' patients programmés aujourd''hui' ELSE ' patient programmé aujourd''hui' END || '</b>';
+    IF v_patient_count > 0 THEN
+      v_patient_part := '👥 <b>' || v_patient_count::text || CASE WHEN v_patient_count > 1 THEN ' patients programmés aujourd''hui' ELSE ' patient programmé aujourd''hui' END || '</b>';
+    END IF;
     IF v_blocked_count > 0 THEN
-      v_blocked_part := ' • 🔒 <b>' || v_blocked_count::text || CASE WHEN v_blocked_count > 1 THEN ' créneaux bloqués' ELSE ' créneau bloqué' END || '</b>';
+      v_blocked_part := '🔒 <b>' || v_blocked_count::text || CASE WHEN v_blocked_count > 1 THEN ' créneaux bloqués' ELSE ' créneau bloqué' END || '</b>';
     END IF;
     v_footer := 'Bonne journée de consultations ! ✨';
   END IF;
 
-  v_msg := v_header || E'\\n' || v_subheader || v_blocked_part || E'\\n\\n' || array_to_string(v_lines, E'\\n') || E'\\n' || v_footer;
+  IF v_patient_part <> '' AND v_blocked_part <> '' THEN
+    v_subheader := v_patient_part || ' • ' || v_blocked_part;
+  ELSIF v_patient_part <> '' THEN
+    v_subheader := v_patient_part;
+  ELSE
+    v_subheader := v_blocked_part;
+  END IF;
+
+  v_msg := v_header || E'\\n' || v_subheader || E'\\n\\n' || array_to_string(v_lines, E'\\n') || E'\\n' || v_footer;
 
   PERFORM net.http_post(
     url := 'https://api.telegram.org/bot' || v_bot_token || '/sendMessage',
@@ -1209,7 +1286,7 @@ BEGIN
   v_cfg := v_cfg || jsonb_build_object(
     'lastSentDate', v_today_str,
     'lastSentAt', to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
-    'lastSentCount', v_patient_count,
+    'lastSentCount', COALESCE(NULLIF(v_patient_count, 0), v_blocked_count),
     'lastStatus', 'sent',
     'lastError', NULL
   );
@@ -1218,7 +1295,7 @@ BEGIN
   SET description = v_cfg::text
   WHERE id = '00000000-0000-4000-8000-743567000001';
 
-  RETURN jsonb_build_object('ok', true, 'action', 'sent', 'count', v_patient_count);
+  RETURN jsonb_build_object('ok', true, 'action', 'sent', 'count', COALESCE(NULLIF(v_patient_count, 0), v_blocked_count));
 END;
 $$;
 
@@ -1236,7 +1313,7 @@ SELECT cron.schedule(
   $cron$SELECT public.send_morning_telegram_digest(false);$cron$
 );
 
--- 5. Fonction de vérification d'état pour l'interface d'administration
+-- 5. Fonction de vérification d'état pour l'interface d'administration (v2)
 CREATE OR REPLACE FUNCTION public.check_morning_cron_status()
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -1248,9 +1325,9 @@ BEGIN
   SELECT EXISTS (
     SELECT 1 FROM cron.job WHERE jobname = 'vincent-osteo-morning-digest' AND active = true
   ) INTO v_exists;
-  RETURN jsonb_build_object('installed', v_exists);
+  RETURN jsonb_build_object('installed', v_exists, 'version', 2);
 EXCEPTION WHEN OTHERS THEN
-  RETURN jsonb_build_object('installed', false);
+  RETURN jsonb_build_object('installed', false, 'version', 0);
 END;
 $$;
 

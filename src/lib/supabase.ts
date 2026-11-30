@@ -230,6 +230,37 @@ export function mapNoteFromDB(n: any): ClientNote {
   };
 }
 
+const INVOICE_PAYMENT_DATES_KEY = 'vincent_osteo_invoice_payment_dates';
+
+function getStoredInvoicePaymentDate(id?: string, invoiceNumber?: string): string | undefined {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return undefined;
+  try {
+    const raw = localStorage.getItem(INVOICE_PAYMENT_DATES_KEY);
+    if (!raw) return undefined;
+    const map = JSON.parse(raw);
+    if (id && map[id]) return String(map[id]).split('T')[0];
+    if (invoiceNumber && map[invoiceNumber]) return String(map[invoiceNumber]).split('T')[0];
+  } catch {}
+  return undefined;
+}
+
+function setStoredInvoicePaymentDate(id?: string, invoiceNumber?: string, paymentDate?: string | null) {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
+  try {
+    const raw = localStorage.getItem(INVOICE_PAYMENT_DATES_KEY);
+    const map = raw ? JSON.parse(raw) : {};
+    const cleanPayDate = paymentDate ? String(paymentDate).split('T')[0] : undefined;
+    if (cleanPayDate) {
+      if (id) map[id] = cleanPayDate;
+      if (invoiceNumber) map[invoiceNumber] = cleanPayDate;
+    } else {
+      if (id) delete map[id];
+      if (invoiceNumber) delete map[invoiceNumber];
+    }
+    localStorage.setItem(INVOICE_PAYMENT_DATES_KEY, JSON.stringify(map));
+  } catch {}
+}
+
 export function normalizeInvoiceDescription(desc?: string): string {
   if (!desc) return "Sesión de osteopatía";
   return desc;
@@ -270,20 +301,39 @@ export function mapInvoiceFromDB(i: any): Invoice {
   );
 
   const finalAmount = isRedemption ? 0 : (isNaN(rawAmount) ? 0 : rawAmount);
+  const invId = String(i.id);
+  const invNum = isRedemption ? (i.invoiceNumber || i.invoice_number || '') : (i.invoiceNumber || i.invoice_number || i.invoicenumber || `FAC-${i.id}`);
+  const status = i.status || 'paid';
+
+  const rawLang = String(i.language || '');
+  const embeddedPaymentDate = rawLang.includes('|pay:') ? rawLang.split('|pay:')[1]?.trim() : undefined;
+  const rawPayDate =
+    i.paymentDate ||
+    i.payment_date ||
+    i.paymentdate ||
+    embeddedPaymentDate ||
+    getStoredInvoicePaymentDate(invId, invNum) ||
+    undefined;
+  const normalizedPayDate = status === 'pending' ? undefined : (rawPayDate ? String(rawPayDate).split('T')[0] : undefined);
+  const normalizedDate = i.date ? String(i.date).split('T')[0] : new Date().toISOString().split('T')[0];
+
+  if (normalizedPayDate) {
+    setStoredInvoicePaymentDate(invId, invNum, normalizedPayDate);
+  }
 
   return {
-    id: String(i.id),
-    invoiceNumber: isRedemption ? (i.invoiceNumber || i.invoice_number || '') : (i.invoiceNumber || i.invoice_number || i.invoicenumber || `FAC-${i.id}`),
+    id: invId,
+    invoiceNumber: invNum,
     clientId: String(i.clientId || i.client_id || i.clientid || ''),
     clientName: i.clientName || i.client_name || i.clientname || '',
-    date: i.date || new Date().toISOString().split('T')[0],
-    paymentDate: i.paymentDate || i.payment_date || i.paymentdate || undefined,
+    date: normalizedDate,
+    paymentDate: normalizedPayDate,
     amount: finalAmount,
     originalAmount: i.originalAmount !== undefined ? Number(i.originalAmount) : (i.original_amount !== undefined ? Number(i.original_amount) : (isRedemption ? 60 : finalAmount)),
     discountAmount: i.discountAmount !== undefined ? Number(i.discountAmount) : (i.discount_amount !== undefined ? Number(i.discount_amount) : (isRedemption ? 60 : undefined)),
     discountType: i.discountType || i.discount_type || (isRedemption ? 'bono' : undefined),
     discountLabel: i.discountLabel || i.discount_label || (isRedemption ? 'Décompté sur Bono' : undefined),
-    status: i.status || 'paid',
+    status,
     paymentMethod: isRedemption ? 'not_applicable' : (i.paymentMethod || i.payment_method || i.paymentmethod || 'card'),
     description: normalizeInvoiceDescription(i.description),
     language: 'es',
@@ -2063,14 +2113,26 @@ export const api = {
     const nextInvoiceNum = isRedemption ? (invoice.invoiceNumber || '') : (invoice.invoiceNumber || await this.getNextInvoiceNumber());
     const invoiceId = invoice.id || crypto.randomUUID();
 
+    const normalizedDate = invoice.date ? String(invoice.date).split('T')[0] : new Date().toISOString().split('T')[0];
+    const normalizedPaymentDate =
+      invoice.status === 'pending'
+        ? undefined
+        : invoice.paymentDate
+        ? String(invoice.paymentDate).split('T')[0]
+        : normalizedDate;
+
     const newInvoice: Invoice = {
       ...invoice,
       id: invoiceId,
       invoiceNumber: nextInvoiceNum,
+      date: normalizedDate,
+      paymentDate: normalizedPaymentDate,
       isBonoRedemption: isRedemption,
       amount: isRedemption ? 0 : (isNaN(rawAmount) ? 0 : rawAmount),
       paymentMethod: isRedemption ? 'not_applicable' : invoice.paymentMethod,
     };
+
+    setStoredInvoicePaymentDate(newInvoice.id, newInvoice.invoiceNumber, normalizedPaymentDate || null);
 
     // Save locally immediately to guarantee persistence
     const currentInvoices = loadLocal('invoices', []);
@@ -2110,7 +2172,9 @@ export const api = {
           client_id: validClientId,
           clientName: newInvoice.clientName,
           client_name: newInvoice.clientName,
-          date: newInvoice.date,
+          date: normalizedDate,
+          paymentDate: normalizedPaymentDate || null,
+          payment_date: normalizedPaymentDate || null,
           amount: Number(newInvoice.amount) || 0,
           originalAmount: Number(newInvoice.originalAmount ?? newInvoice.amount) || 0,
           original_amount: Number(newInvoice.originalAmount ?? newInvoice.amount) || 0,
@@ -2124,7 +2188,7 @@ export const api = {
           paymentMethod: newInvoice.paymentMethod || 'card',
           payment_method: newInvoice.paymentMethod || 'card',
           description: normalizeInvoiceDescription(newInvoice.description),
-          language: 'es',
+          language: normalizedPaymentDate ? `es|pay:${normalizedPaymentDate}` : 'es',
           quantity: 1,
           noteId: newInvoice.noteId || null,
           note_id: newInvoice.noteId || null,
@@ -2143,9 +2207,11 @@ export const api = {
             invoiceNumber: mapped.invoiceNumber || newInvoice.invoiceNumber,
             clientId: newInvoice.clientId || mapped.clientId,
             clientName: newInvoice.clientName || mapped.clientName,
-            paymentDate: newInvoice.paymentDate || mapped.paymentDate,
+            date: normalizedDate,
+            paymentDate: normalizedPaymentDate,
             noteId: newInvoice.noteId || mapped.noteId,
           };
+          setStoredInvoicePaymentDate(finalInvoice.id, finalInvoice.invoiceNumber, normalizedPaymentDate || null);
           const fresh = loadLocal('invoices', []);
           const fIdx = fresh.findIndex(i => i.id === finalInvoice.id || (finalInvoice.invoiceNumber && i.invoiceNumber === finalInvoice.invoiceNumber));
           if (fIdx !== -1) fresh[fIdx] = finalInvoice;
@@ -2164,14 +2230,30 @@ export const api = {
   },
 
   async updateInvoice(invoice: Invoice): Promise<Invoice> {
+    const normalizedDate = invoice.date ? String(invoice.date).split('T')[0] : new Date().toISOString().split('T')[0];
+    const normalizedPaymentDate =
+      invoice.status === 'pending'
+        ? undefined
+        : invoice.paymentDate
+        ? String(invoice.paymentDate).split('T')[0]
+        : normalizedDate;
+
+    const normalizedInvoice: Invoice = {
+      ...invoice,
+      date: normalizedDate,
+      paymentDate: normalizedPaymentDate,
+    };
+
+    setStoredInvoicePaymentDate(normalizedInvoice.id, normalizedInvoice.invoiceNumber, normalizedPaymentDate || null);
+
     // Save locally immediately to guarantee persistence
     const current = loadLocal('invoices', []);
-    const index = current.findIndex(c => c.id === invoice.id);
+    const index = current.findIndex(c => c.id === normalizedInvoice.id);
     if (index !== -1) {
-      current[index] = invoice;
+      current[index] = normalizedInvoice;
       saveLocal('invoices', current);
     } else {
-      current.unshift(invoice);
+      current.unshift(normalizedInvoice);
       saveLocal('invoices', current);
     }
 
@@ -2179,13 +2261,13 @@ export const api = {
       try {
         const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
         let validClientId: string | null = null;
-        if (invoice.clientId && UUID_REGEX.test(invoice.clientId)) {
-          validClientId = invoice.clientId;
-        } else if (invoice.clientName) {
+        if (normalizedInvoice.clientId && UUID_REGEX.test(normalizedInvoice.clientId)) {
+          validClientId = normalizedInvoice.clientId;
+        } else if (normalizedInvoice.clientName) {
           try {
             const { data: dbClients } = await supabase.from('clients').select('id, firstName, lastName');
             if (dbClients) {
-              const cleanTarget = invoice.clientName.toLowerCase().replace(/[^a-z0-9]/g, '');
+              const cleanTarget = normalizedInvoice.clientName.toLowerCase().replace(/[^a-z0-9]/g, '');
               const matched = dbClients.find(c => {
                 const full = `${c.firstName || ''} ${c.lastName || ''}`.toLowerCase().replace(/[^a-z0-9]/g, '');
                 return full.includes(cleanTarget) || cleanTarget.includes(full);
@@ -2196,45 +2278,49 @@ export const api = {
         }
 
         const cleanPayload: Record<string, any> = {
-          invoiceNumber: invoice.invoiceNumber,
-          invoice_number: invoice.invoiceNumber,
+          invoiceNumber: normalizedInvoice.invoiceNumber,
+          invoice_number: normalizedInvoice.invoiceNumber,
           clientId: validClientId,
           client_id: validClientId,
-          clientName: invoice.clientName,
-          client_name: invoice.clientName,
-          date: invoice.date,
-          amount: Number(invoice.amount) || 0,
-          status: invoice.status || 'paid',
-          paymentMethod: invoice.paymentMethod || 'card',
-          payment_method: invoice.paymentMethod || 'card',
-          description: normalizeInvoiceDescription(invoice.description),
-          language: 'es',
+          clientName: normalizedInvoice.clientName,
+          client_name: normalizedInvoice.clientName,
+          date: normalizedDate,
+          paymentDate: normalizedPaymentDate || null,
+          payment_date: normalizedPaymentDate || null,
+          amount: Number(normalizedInvoice.amount) || 0,
+          status: normalizedInvoice.status || 'paid',
+          paymentMethod: normalizedInvoice.paymentMethod || 'card',
+          payment_method: normalizedInvoice.paymentMethod || 'card',
+          description: normalizeInvoiceDescription(normalizedInvoice.description),
+          language: normalizedPaymentDate ? `es|pay:${normalizedPaymentDate}` : 'es',
           quantity: 1,
-          originalAmount: Number(invoice.originalAmount ?? invoice.amount) || 0,
-          original_amount: Number(invoice.originalAmount ?? invoice.amount) || 0,
-          discountAmount: Number(invoice.discountAmount ?? 0),
-          discount_amount: Number(invoice.discountAmount ?? 0),
-          discountType: invoice.discountType || null,
-          discount_type: invoice.discountType || null,
-          discountLabel: invoice.discountLabel || null,
-          discount_label: invoice.discountLabel || null,
-          noteId: invoice.noteId || null,
-          note_id: invoice.noteId || null,
+          originalAmount: Number(normalizedInvoice.originalAmount ?? normalizedInvoice.amount) || 0,
+          original_amount: Number(normalizedInvoice.originalAmount ?? normalizedInvoice.amount) || 0,
+          discountAmount: Number(normalizedInvoice.discountAmount ?? 0),
+          discount_amount: Number(normalizedInvoice.discountAmount ?? 0),
+          discountType: normalizedInvoice.discountType || null,
+          discount_type: normalizedInvoice.discountType || null,
+          discountLabel: normalizedInvoice.discountLabel || null,
+          discount_label: normalizedInvoice.discountLabel || null,
+          noteId: normalizedInvoice.noteId || null,
+          note_id: normalizedInvoice.noteId || null,
         };
 
-        const result = await executeResilientUpdate('invoices', invoice.id, [cleanPayload]);
+        const result = await executeResilientUpdate('invoices', normalizedInvoice.id, [cleanPayload]);
         if (result.success && result.data) {
           const mapped = mapInvoiceFromDB(result.data);
           const finalInvoice: Invoice = {
-            ...invoice,
+            ...normalizedInvoice,
             ...mapped,
-            clientId: invoice.clientId || mapped.clientId,
-            clientName: invoice.clientName || mapped.clientName,
-            paymentDate: invoice.paymentDate || mapped.paymentDate,
-            noteId: invoice.noteId || mapped.noteId,
+            clientId: normalizedInvoice.clientId || mapped.clientId,
+            clientName: normalizedInvoice.clientName || mapped.clientName,
+            date: normalizedDate,
+            paymentDate: normalizedPaymentDate,
+            noteId: normalizedInvoice.noteId || mapped.noteId,
           };
+          setStoredInvoicePaymentDate(finalInvoice.id, finalInvoice.invoiceNumber, normalizedPaymentDate || null);
           const fresh = loadLocal('invoices', []);
-          const fIdx = fresh.findIndex(i => i.id === invoice.id);
+          const fIdx = fresh.findIndex(i => i.id === normalizedInvoice.id);
           if (fIdx !== -1) fresh[fIdx] = finalInvoice;
           saveLocal('invoices', fresh);
           return finalInvoice;
@@ -2246,7 +2332,7 @@ export const api = {
       }
     }
 
-    return invoice;
+    return normalizedInvoice;
   },
 
   async deleteInvoice(id: string, invoiceNumber?: string): Promise<boolean> {

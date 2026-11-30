@@ -177,7 +177,20 @@ export default async function handler(req, res) {
       if (!startRaw) continue;
       const startDate = new Date(startRaw);
       if (isNaN(startDate.getTime())) continue;
-      if (getZonedDateString(startDate, timeZone) !== todayStr) continue;
+      const evStartStr = getZonedDateString(startDate, timeZone);
+      let occursToday = evStartStr === todayStr;
+      let isMultiDaySpan = false;
+      if (!occursToday && endRaw) {
+        const endDate = new Date(endRaw);
+        if (!isNaN(endDate.getTime()) && endDate.getTime() > startDate.getTime()) {
+          const evEndStr = getZonedDateString(new Date(endDate.getTime() - 1000), timeZone);
+          if (evStartStr <= todayStr && evEndStr >= todayStr) {
+            occursToday = true;
+            isMultiDaySpan = true;
+          }
+        }
+      }
+      if (!occursToday) continue;
 
       const rawDesc = String(row.description || row.notes || row.note || '');
       let eventType = row.eventType || row.event_type || row.type;
@@ -188,27 +201,35 @@ export default async function handler(req, res) {
           eventType = match[1].toLowerCase() === 'appointment' ? 'appointment' : 'blocked';
         }
       }
-      const summaryStr = String(row.summary || row.title || row.intitule || '').trim();
+      const rawSummary = String(row.summary || row.title || row.intitule || '');
+      const summaryStr = rawSummary
+        .replace(/\[(?:eventType|type|gcalId|gcal_id|clientName|client_name):[^\]]*\]/gi, '')
+        .trim();
       const rawClientId = row.clientId || row.client_id || row.clientid || row.patient_id || '';
+      const metaClientNameMatch = rawDesc.match(/\[clientName:([^\]]+)\]/i);
+      const metaClientName = metaClientNameMatch?.[1]?.trim();
       if (!eventType) {
-        if (rawClientId || !summaryStr || GENERIC_APPOINTMENT_SUMMARIES.has(summaryStr.toLowerCase())) {
+        if (rawClientId || metaClientName || !summaryStr || GENERIC_APPOINTMENT_SUMMARIES.has(summaryStr.toLowerCase())) {
           eventType = 'appointment';
         } else {
           eventType = 'blocked';
         }
       }
-      const metaClientNameMatch = rawDesc.match(/\[clientName:([^\]]+)\]/i);
-      const metaClientName = metaClientNameMatch?.[1]?.trim();
       const cleanDesc = rawDesc
-        .replace(/\[eventType:[a-z]+\]/gi, '')
-        .replace(/\[type:[a-z]+\]/gi, '')
-        .replace(/\[gcalId:[^\]]+\]/gi, '')
-        .replace(/\[clientName:[^\]]+\]/gi, '')
+        .replace(/\[(?:eventType|type|gcalId|gcal_id|clientName|client_name):[^\]]*\]/gi, '')
+        .replace(/[ \t]*\n[ \t]*/g, '\n')
+        .replace(/\n{2,}/g, '\n')
         .trim();
 
       const startFmt = formatTimeInZone(startRaw, timeZone);
       const endFmt = endRaw ? formatTimeInZone(endRaw, timeZone) : '';
-      const timeRange = endFmt ? `${startFmt} - ${endFmt}` : startFmt;
+      const allDayLabel =
+        lang === 'es' ? 'Todo el día' : lang === 'en' ? 'All day' : 'Journée entière';
+      const timeRange = isMultiDaySpan
+        ? allDayLabel
+        : endFmt
+        ? `${startFmt} - ${endFmt}`
+        : startFmt;
 
       if (eventType !== 'appointment') {
         if (cfg.includeBlockedSlots === false) continue;
@@ -273,7 +294,7 @@ export default async function handler(req, res) {
     const patientCount = appointments.filter((a) => a.eventType !== 'blocked').length;
     const blockedCount = appointments.filter((a) => a.eventType === 'blocked').length;
 
-    if (patientCount === 0 && (!force || appointments.length === 0)) {
+    if (appointments.length === 0) {
       const nextCfg = {
         ...cfg,
         lastSentDate: todayStr,

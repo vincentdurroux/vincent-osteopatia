@@ -1048,6 +1048,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
   const [inlineInvoiceDiscountLabel, setInlineInvoiceDiscountLabel] = useState<string>('');
   const [inlineInvoicePaymentMethod, setInlineInvoicePaymentMethod] = useState<'card' | 'cash' | 'transfer'>('card');
   const [inlineInvoiceStatus, setInlineInvoiceStatus] = useState<'paid' | 'pending'>('paid');
+  const [inlineInvoicePaymentDate, setInlineInvoicePaymentDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
 
   const [isEditInvoiceOpen, setIsEditInvoiceOpen] = useState(false);
   const [editingInvoice, setEditingInvoice] = useState<Invoice | null>(null);
@@ -2044,7 +2045,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
             status: inlineInvoiceStatus,
             paymentMethod: inlineInvoicePaymentMethod,
             date: noteDateStr,
-            paymentDate: inlineInvoiceStatus === 'paid' ? noteDateStr : undefined,
+            paymentDate: inlineInvoiceStatus === 'paid' ? (inlineInvoicePaymentDate || noteDateStr) : undefined,
             description: `Bono Ostéopathie - Forfait ${totalSessions} séances`,
             language: 'es',
             quantity: 1,
@@ -2125,7 +2126,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
           status: inlineInvoiceStatus,
           paymentMethod: finalPaymentMethod,
           date: noteDateStr,
-          paymentDate: inlineInvoiceStatus === 'paid' ? noteDateStr : undefined,
+          paymentDate: inlineInvoiceStatus === 'paid' ? (inlineInvoicePaymentDate || noteDateStr) : undefined,
           description: normalizeInvoiceDescription(formatLocalizedBonoText(finalDescription, lang)),
           language: 'es',
           quantity: 1,
@@ -2378,12 +2379,19 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
       const updated = await api.updateInvoice({
         ...editingInvoice,
         clientName,
+        date: (editingInvoice.date || '').split('T')[0],
+        paymentDate: editingInvoice.status === 'paid'
+          ? ((editingInvoice.paymentDate || editingInvoice.date || '').split('T')[0] || undefined)
+          : undefined,
         language: 'es',
         description: normalizeInvoiceDescription(editingInvoice.description),
         quantity: 1,
       });
 
       setInvoices(prev => sortInvoicesByDate(prev.map(i => i.id === updated.id ? updated : i), false));
+      if (selectedInvoiceForPrint?.id === updated.id) {
+        setSelectedInvoiceForPrint(updated);
+      }
       setIsEditInvoiceOpen(false);
       setEditingInvoice(null);
     } catch (err) {
@@ -6061,6 +6069,13 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                             : associatedInvoice.paymentMethod === 'card' ? (lang === 'fr' ? 'Carte' : lang === 'es' ? 'Tarjeta' : 'Card') :
                                               associatedInvoice.paymentMethod === 'cash' ? (lang === 'fr' ? 'Espèces' : lang === 'es' ? 'Efectivo' : 'Cash') : (lang === 'fr' ? 'Virement' : lang === 'es' ? 'Transferencia' : 'Transfer')
                                         }
+                                        {associatedInvoice.status === 'paid' && associatedInvoice.paymentDate && (
+                                          <span className="text-emerald-700 font-semibold">
+                                            {' • '}
+                                            {lang === 'fr' ? 'Réglée le ' : lang === 'es' ? 'Pagada el ' : 'Paid on '}
+                                            {new Date(associatedInvoice.paymentDate).toLocaleDateString(lang === 'fr' ? 'fr-FR' : lang === 'es' ? 'es-ES' : 'en-US')}
+                                          </span>
+                                        )}
                                       </p>
                                     </div>
                                   </div>
@@ -6076,6 +6091,17 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                         <span>{lang === 'fr' ? 'Marquer payée' : lang === 'es' ? 'Marcar pagada' : 'Mark paid'}</span>
                                       </button>
                                     )}
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setEditingInvoice(associatedInvoice);
+                                        setIsEditInvoiceOpen(true);
+                                      }}
+                                      className="p-1.5 hover:bg-black/5 text-gray-500 hover:text-primary rounded-xl transition-all cursor-pointer"
+                                      title={lang === 'fr' ? 'Modifier la facture / date de règlement' : lang === 'es' ? 'Editar factura / fecha de pago' : 'Edit invoice / payment date'}
+                                    >
+                                      <Pencil size={13} />
+                                    </button>
                                     <button
                                       type="button"
                                       onClick={() => setSelectedInvoiceForPrint(associatedInvoice)}
@@ -6328,8 +6354,8 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                         </div>
                                       )}
 
-                                      {/* Payment Method & Status */}
-                                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                      {/* Payment Method, Status & Payment Date */}
+                                      <div className={`grid grid-cols-1 ${inlineInvoiceStatus === 'paid' ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-2`}>
                                         <div>
                                           <label className="text-[9px] uppercase tracking-wider font-bold text-gray-400 block mb-0.5">
                                             {translations[lang].admin.billing.tableMethod}
@@ -6357,6 +6383,19 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                             <option value="pending">{translations[lang].admin.billing.statusPending}</option>
                                           </select>
                                         </div>
+                                        {inlineInvoiceStatus === 'paid' && (
+                                          <div>
+                                            <label className="text-[9px] uppercase tracking-wider font-bold text-gray-400 block mb-0.5">
+                                              {lang === 'fr' ? 'Date de règlement' : lang === 'es' ? 'Fecha de pago' : 'Payment date'}
+                                            </label>
+                                            <input
+                                              type="date"
+                                              value={inlineInvoicePaymentDate}
+                                              onChange={(e) => setInlineInvoicePaymentDate(e.target.value)}
+                                              className="w-full p-2 bg-white rounded-xl border border-black/10 text-xs focus:outline-none focus:ring-1 focus:ring-primary"
+                                            />
+                                          </div>
+                                        )}
                                       </div>
 
                                       {/* Final Net Amount Display */}
@@ -6423,6 +6462,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                         setInlineIncludeToday(true);
                                         setInlineInvoicePaymentMethod('card');
                                         setInlineInvoiceStatus('paid');
+                                        setInlineInvoicePaymentDate(note.date ? note.date.split('T')[0] : new Date().toISOString().split('T')[0]);
                                       }}
                                       className="flex items-center gap-1.5 px-3 py-1.5 bg-primary/10 hover:bg-primary text-primary hover:text-white rounded-xl text-xs font-bold transition-all shadow-xs group/btn"
                                     >
@@ -8305,7 +8345,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                         </td>
                         <td className="py-4 text-gray-500 text-xs">
                           <div className="font-medium text-gray-700">{new Date(inv.date).toLocaleDateString(lang === 'fr' ? 'fr-FR' : lang === 'es' ? 'es-ES' : 'en-US')}</div>
-                          {inv.status === 'paid' && inv.paymentDate && inv.paymentDate !== inv.date ? (
+                          {inv.status === 'paid' && inv.paymentDate && inv.paymentDate.split('T')[0] !== inv.date.split('T')[0] ? (
                             <div className="text-[10px] text-emerald-700 font-semibold mt-0.5">
                               {lang === 'fr' ? 'Règlement : ' : lang === 'es' ? 'Pago: ' : 'Paid: '}
                               {new Date(inv.paymentDate).toLocaleDateString(lang === 'fr' ? 'fr-FR' : lang === 'es' ? 'es-ES' : 'en-US')}
@@ -10447,7 +10487,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                     <input
                       type="date"
                       required
-                      value={newInvoice.paymentDate || newInvoice.date}
+                      value={(newInvoice.paymentDate || newInvoice.date || '').split('T')[0]}
                       onChange={(e) => setNewInvoice(prev => ({ ...prev, paymentDate: e.target.value }))}
                       className="w-full p-2.5 bg-secondary rounded-xl border border-black/5 text-xs focus:outline-none focus:ring-1 focus:ring-primary focus:bg-white transition-all"
                     />
@@ -10985,20 +11025,35 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                   />
                 </div>
 
-                {editingInvoice.status === 'paid' && (
+                <div className={`grid grid-cols-1 ${editingInvoice.status === 'paid' ? 'sm:grid-cols-2' : ''} gap-3`}>
                   <div>
                     <label className="text-[10px] uppercase tracking-wider font-bold text-gray-400 block mb-1">
-                      {lang === 'fr' ? 'Date de règlement' : lang === 'es' ? 'Fecha de pago' : 'Payment date'}
+                      {lang === 'fr' ? 'Date de consultation / facture' : lang === 'es' ? 'Fecha de consulta / factura' : 'Consultation / invoice date'}
                     </label>
                     <input
                       type="date"
                       required
-                      value={editingInvoice.paymentDate || editingInvoice.date}
-                      onChange={(e) => setEditingInvoice(prev => prev ? ({ ...prev, paymentDate: e.target.value }) : null)}
+                      value={(editingInvoice.date || '').split('T')[0]}
+                      onChange={(e) => setEditingInvoice(prev => prev ? ({ ...prev, date: e.target.value }) : null)}
                       className="w-full p-2.5 bg-secondary rounded-xl border border-black/5 text-xs focus:outline-none focus:ring-1 focus:ring-primary focus:bg-white transition-all"
                     />
                   </div>
-                )}
+
+                  {editingInvoice.status === 'paid' && (
+                    <div>
+                      <label className="text-[10px] uppercase tracking-wider font-bold text-gray-400 block mb-1">
+                        {lang === 'fr' ? 'Date de règlement' : lang === 'es' ? 'Fecha de pago' : 'Payment date'}
+                      </label>
+                      <input
+                        type="date"
+                        required
+                        value={(editingInvoice.paymentDate || editingInvoice.date || '').split('T')[0]}
+                        onChange={(e) => setEditingInvoice(prev => prev ? ({ ...prev, paymentDate: e.target.value }) : null)}
+                        className="w-full p-2.5 bg-secondary rounded-xl border border-black/5 text-xs focus:outline-none focus:ring-1 focus:ring-primary focus:bg-white transition-all"
+                      />
+                    </div>
+                  )}
+                </div>
 
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between pt-4 gap-2.5">
                   <button
@@ -11301,7 +11356,14 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                   <div className="text-right">
                     <span className="text-[10px] uppercase font-bold tracking-widest text-primary/60">RECIBO DE HONORARIOS</span>
                     <h3 className="text-base font-bold text-gray-800 mt-1">{selectedInvoiceForPrint.invoiceNumber}</h3>
-                    <p className="text-gray-400 mt-1">Fecha de emisión : {new Date(selectedInvoiceForPrint.date).toLocaleDateString('es-ES', { day: 'numeric', month: 'long', year: 'numeric' })}</p>
+                    <p className="text-gray-400 mt-1">
+                      Fecha de tratamiento : {new Date(selectedInvoiceForPrint.date).toLocaleDateString('es-ES', { day: 'numeric', month: 'long', year: 'numeric' })}
+                    </p>
+                    {selectedInvoiceForPrint.status === 'paid' && (
+                      <p className="text-emerald-700 font-semibold text-[11px] mt-0.5">
+                        Fecha de pago : {new Date(selectedInvoiceForPrint.paymentDate || selectedInvoiceForPrint.date).toLocaleDateString('es-ES', { day: 'numeric', month: 'long', year: 'numeric' })}
+                      </p>
+                    )}
                   </div>
                 </div>
 
@@ -11512,9 +11574,6 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                     <p className="text-lg font-bold font-serif text-emerald-700 mt-1">
                       {selectedRecapForPrint.collectedTotal !== undefined ? selectedRecapForPrint.collectedTotal : selectedRecapForPrint.total} €
                     </p>
-                    <p className="text-[8px] text-emerald-600 font-medium mt-0.5">
-                      {selectedRecapForPrint.collectedCount !== undefined ? selectedRecapForPrint.collectedCount : selectedRecapForPrint.count} {lang === 'fr' ? 'réglées' : lang === 'es' ? 'pagadas' : 'paid'}
-                    </p>
                   </div>
                   <div className="bg-[#f4f4ec] p-3.5 rounded-2xl border border-black/5">
                     <p className="text-[9px] uppercase font-bold text-amber-800">
@@ -11523,9 +11582,6 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                     <p className="text-lg font-bold font-serif text-amber-700 mt-1">
                       {selectedRecapForPrint.pendingTotal || 0} €
                     </p>
-                    <p className="text-[8px] text-amber-600 font-medium mt-0.5">
-                      {selectedRecapForPrint.invoices.filter(i => i.status === 'pending').length} {lang === 'fr' ? 'en attente' : lang === 'es' ? 'pendientes' : 'pending'}
-                    </p>
                   </div>
                   <div className="bg-[#f4f4ec] p-3.5 rounded-2xl border border-black/5">
                     <p className="text-[9px] uppercase font-bold text-gray-400">
@@ -11533,9 +11589,6 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                     </p>
                     <p className="text-lg font-bold font-serif text-primary mt-1">
                       {selectedRecapForPrint.total} €
-                    </p>
-                    <p className="text-[8px] text-gray-400 font-medium mt-0.5">
-                      {selectedRecapForPrint.count} {lang === 'fr' ? 'consultations' : lang === 'es' ? 'consultas' : 'consultations'}
                     </p>
                   </div>
                 </div>

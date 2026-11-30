@@ -387,8 +387,20 @@ async function getTodayAppointments(cfg: StoredNotificationConfig): Promise<{
       const startDate = new Date(startRaw);
       if (isNaN(startDate.getTime())) continue;
 
-      const evDateStr = getZonedDateString(startDate, timeZone);
-      if (evDateStr !== todayStr) continue;
+      const evStartStr = getZonedDateString(startDate, timeZone);
+      let occursToday = evStartStr === todayStr;
+      let isMultiDaySpan = false;
+      if (!occursToday && endRaw) {
+        const endDate = new Date(endRaw);
+        if (!isNaN(endDate.getTime()) && endDate.getTime() > startDate.getTime()) {
+          const evEndStr = getZonedDateString(new Date(endDate.getTime() - 1000), timeZone);
+          if (evStartStr <= todayStr && evEndStr >= todayStr) {
+            occursToday = true;
+            isMultiDaySpan = true;
+          }
+        }
+      }
+      if (!occursToday) continue;
 
       const rawDesc = String(row.description || row.notes || row.note || '');
       let eventType: string | undefined = row.eventType || row.event_type || row.type;
@@ -400,11 +412,16 @@ async function getTodayAppointments(cfg: StoredNotificationConfig): Promise<{
         }
       }
 
-      const summaryStr = String(row.summary || row.title || row.intitule || '').trim();
+      const rawSummary = String(row.summary || row.title || row.intitule || '');
+      const summaryStr = rawSummary
+        .replace(/\[(?:eventType|type|gcalId|gcal_id|clientName|client_name):[^\]]*\]/gi, '')
+        .trim();
       const rawClientId = row.clientId || row.client_id || row.clientid || row.patient_id || '';
+      const metaClientNameMatch = rawDesc.match(/\[clientName:([^\]]+)\]/i);
+      const metaClientName = metaClientNameMatch?.[1]?.trim();
 
       if (!eventType) {
-        if (rawClientId) {
+        if (rawClientId || metaClientName) {
           eventType = 'appointment';
         } else if (!summaryStr || GENERIC_APPOINTMENT_SUMMARIES.has(summaryStr.toLowerCase())) {
           eventType = 'appointment';
@@ -413,19 +430,21 @@ async function getTodayAppointments(cfg: StoredNotificationConfig): Promise<{
         }
       }
 
-      const metaClientNameMatch = rawDesc.match(/\[clientName:([^\]]+)\]/i);
-      const metaClientName = metaClientNameMatch?.[1]?.trim();
-
       const cleanDesc = rawDesc
-        .replace(/\[eventType:[a-z]+\]/gi, '')
-        .replace(/\[type:[a-z]+\]/gi, '')
-        .replace(/\[gcalId:[^\]]+\]/gi, '')
-        .replace(/\[clientName:[^\]]+\]/gi, '')
+        .replace(/\[(?:eventType|type|gcalId|gcal_id|clientName|client_name):[^\]]*\]/gi, '')
+        .replace(/[ \t]*\n[ \t]*/g, '\n')
+        .replace(/\n{2,}/g, '\n')
         .trim();
 
       const startFmt = formatTimeInZone(startRaw, timeZone);
       const endFmt = endRaw ? formatTimeInZone(endRaw, timeZone) : '';
-      const timeRange = endFmt ? `${startFmt} - ${endFmt}` : startFmt;
+      const allDayLabel =
+        cfg.language === 'es' ? 'Todo el día' : cfg.language === 'en' ? 'All day' : 'Journée entière';
+      const timeRange = isMultiDaySpan
+        ? allDayLabel
+        : endFmt
+        ? `${startFmt} - ${endFmt}`
+        : startFmt;
 
       if (eventType === 'blocked') {
         if (cfg.includeBlockedSlots === false) continue;
@@ -522,19 +541,28 @@ function formatDigestMessage(
 
   const header = `🦴 ${b('Vincent Osteopatía')} — ${b(capitalizedDate)}`;
 
-  const blockedSuffixFr =
-    blockedCount > 0 ? ` • 🔒 ${blockedCount} créneau${blockedCount > 1 ? 'x' : ''} bloqué${blockedCount > 1 ? 's' : ''}` : '';
-  const blockedSuffixEs =
-    blockedCount > 0 ? ` • 🔒 ${blockedCount} horario${blockedCount > 1 ? 's' : ''} bloqueado${blockedCount > 1 ? 's' : ''}` : '';
-  const blockedSuffixEn =
-    blockedCount > 0 ? ` • 🔒 ${blockedCount} blocked slot${blockedCount > 1 ? 's' : ''}` : '';
+  const patientPart =
+    lang === 'fr'
+      ? `👥 ${b(`${patientCount} patient${patientCount > 1 ? 's' : ''} programmé${patientCount > 1 ? 's' : ''} aujourd'hui`)}`
+      : lang === 'es'
+      ? `👥 ${b(`${patientCount} paciente${patientCount > 1 ? 's' : ''} programado${patientCount > 1 ? 's' : ''} hoy`)}`
+      : `👥 ${b(`${patientCount} patient${patientCount > 1 ? 's' : ''} scheduled today`)}`;
+
+  const blockedPart =
+    blockedCount > 0
+      ? lang === 'fr'
+        ? `🔒 ${b(`${blockedCount} créneau${blockedCount > 1 ? 'x' : ''} bloqué${blockedCount > 1 ? 's' : ''}`)}`
+        : lang === 'es'
+        ? `🔒 ${b(`${blockedCount} horario${blockedCount > 1 ? 's' : ''} bloqueado${blockedCount > 1 ? 's' : ''}`)}`
+        : `🔒 ${b(`${blockedCount} blocked slot${blockedCount > 1 ? 's' : ''}`)}`
+      : '';
 
   const subheader =
-    lang === 'fr'
-      ? `👥 ${b(`${patientCount} patient${patientCount > 1 ? 's' : ''} programmé${patientCount > 1 ? 's' : ''} aujourd'hui`)}${esc(blockedSuffixFr)}`
-      : lang === 'es'
-      ? `👥 ${b(`${patientCount} paciente${patientCount > 1 ? 's' : ''} programado${patientCount > 1 ? 's' : ''} hoy`)}${esc(blockedSuffixEs)}`
-      : `👥 ${b(`${patientCount} patient${patientCount > 1 ? 's' : ''} scheduled today`)}${esc(blockedSuffixEn)}`;
+    patientCount > 0 && blockedPart
+      ? `${patientPart} • ${blockedPart}`
+      : patientCount > 0
+      ? patientPart
+      : blockedPart || patientPart;
 
   const lines: string[] = [header, subheader, ''];
 

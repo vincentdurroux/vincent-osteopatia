@@ -53,7 +53,7 @@ const UI_TEXT = {
     scheduleTitle: 'Horaire matinal & Contenu du récapitulatif',
     scheduleSubtitle: 'Silence automatique les jours sans patient programmé.',
     activeRule:
-      "Règle active : la notification est envoyée si au moins 1 rendez-vous patient est programmé dans la journée (et inclut vos créneaux bloqués avec leur titre / motif).",
+      "Règle active : la notification est envoyée dès qu'au moins 1 rendez-vous patient ou créneau bloqué est prévu dans la journée.",
     sendTimeLabel: "Heure d'envoi",
     timezoneLabel: 'Fuseau horaire',
     messageLangLabel: 'Langue du message',
@@ -73,8 +73,8 @@ const UI_TEXT = {
     recipientIdLabel: 'Identifiant Destinataire (Chat ID)',
     detectBtn: 'Détecter automatiquement',
     lastStatusLabel: 'Dernier état',
-    statusSent: (count: number) => `✓ Envoyé (${count} patient${count > 1 ? 's' : ''})`,
-    statusSkipped: 'Ignoré (0 patient ce jour-là)',
+    statusSent: (count: number) => `✓ Envoyé (${count} élément${count > 1 ? 's' : ''})`,
+    statusSkipped: 'Ignoré (aucun événement ce jour-là)',
     statusError: (err: string) => `Erreur : ${err}`,
     statusReady: 'Prêt pour le prochain envoi',
     lastSentLabel: 'Dernier envoi',
@@ -83,9 +83,12 @@ const UI_TEXT = {
     copyBtn: 'Copier',
     cloudCardTitle: 'Envoi Automatique 24h/24 (Application fermée)',
     cloudActiveBadge: '✓ Actif 24h/24',
+    cloudUpdateBadge: 'Mise à jour SQL recommandée',
     cloudPendingBadge: 'À activer (1 clic)',
     cloudActiveDesc:
       "Le planificateur Cloud Supabase (pg_cron) est actif 24h/24 : vous recevrez votre récapitulatif chaque matin à l'heure programmée même lorsque votre application, navigateur et ordinateur sont complètement fermés.",
+    cloudUpdateIntro:
+      "Une nouvelle version du script Cloud 24h/24 est disponible (supprime les balises [gcalId] / [clientName] et inclut les créneaux bloqués). Copiez-la et exécutez-la une fois dans Supabase SQL Editor :",
     cloudSetupIntro:
       "Pour recevoir votre notification matinale à l'heure exacte même quand l'application est fermée, activez une seule fois le planificateur autonome dans votre base Supabase :",
     cloudStep1Btn: '1. Copier le script Cloud 24h/24',
@@ -94,12 +97,19 @@ const UI_TEXT = {
     cloudStep2Hint: 'Collez le script dans SQL Editor puis cliquez sur "Run".',
     cloudVerifyBtn: "3. Vérifier l'activation",
     cloudVerifiedSuccess:
-      "Planificateur Cloud 24h/24 détecté et actif ! Vous recevrez vos notifications même l'application fermée.",
+      "Planificateur Cloud 24h/24 à jour et actif ! Vous recevrez vos notifications propres avec les créneaux bloqués même l'application fermée.",
+    cloudVerifiedNeedsUpdate:
+      "Le planificateur est actif mais utilise encore l'ancienne version. Collez le nouveau script dans Supabase > SQL Editor et cliquez sur Run.",
     cloudVerifiedNotYet:
       "Le planificateur n'est pas encore détecté. Assurez-vous d'avoir collé le script dans Supabase > SQL Editor et cliqué sur Run.",
     previewTitle: "Aperçu de la notification d'aujourd'hui",
-    patientCount: (count: number) => `${count} patient${count > 1 ? 's' : ''}`,
-    noPatientsTitle: "Aucun patient programmé aujourd'hui",
+    patientCount: (patients: number, blocked: number) => {
+      const parts: string[] = [];
+      if (patients > 0) parts.push(`${patients} patient${patients > 1 ? 's' : ''}`);
+      if (blocked > 0) parts.push(`${blocked} bloqué${blocked > 1 ? 's' : ''}`);
+      return parts.length > 0 ? parts.join(' • ') : '0 événement';
+    },
+    noPatientsTitle: "Aucun événement programmé aujourd'hui",
     noPatientsDesc: (dateStr: string) =>
       `Pour le ${dateStr || 'jour'}, aucune notification matinale ne sera envoyée.`,
     sendDigestBtn: "Envoyer le récapitulatif d'aujourd'hui",
@@ -123,7 +133,7 @@ const UI_TEXT = {
     scheduleTitle: 'Horario matinal y Contenido del resumen',
     scheduleSubtitle: 'Silencio automático los días sin pacientes programados.',
     activeRule:
-      'Regla activa: la notificación se envía si hay al menos 1 cita de paciente programada en el día (e incluye los horarios bloqueados con su título / motivo).',
+      'Regla activa: la notificación se envía si hay al menos 1 cita de paciente o un horario bloqueado programado en el día.',
     sendTimeLabel: 'Hora de envío',
     timezoneLabel: 'Zona horaria',
     messageLangLabel: 'Idioma del mensaje',
@@ -143,8 +153,8 @@ const UI_TEXT = {
     recipientIdLabel: 'ID del Destinatario (Chat ID)',
     detectBtn: 'Detectar automáticamente',
     lastStatusLabel: 'Último estado',
-    statusSent: (count: number) => `✓ Enviado (${count} paciente${count > 1 ? 's' : ''})`,
-    statusSkipped: 'Omitido (0 pacientes ese día)',
+    statusSent: (count: number) => `✓ Enviado (${count} evento${count > 1 ? 's' : ''})`,
+    statusSkipped: 'Omitido (0 eventos ese día)',
     statusError: (err: string) => `Error: ${err}`,
     statusReady: 'Listo para el próximo envío',
     lastSentLabel: 'Último envío',
@@ -153,9 +163,12 @@ const UI_TEXT = {
     copyBtn: 'Copiar',
     cloudCardTitle: 'Envío Automático 24h/24 (Aplicación cerrada)',
     cloudActiveBadge: '✓ Activo 24h/24',
+    cloudUpdateBadge: 'Actualización SQL recomendada',
     cloudPendingBadge: 'Por activar (1 clic)',
     cloudActiveDesc:
       'El planificador Cloud de Supabase (pg_cron) está activo 24h/24: recibirá su resumen cada mañana a la hora programada incluso cuando la aplicación, el navegador y el ordenador estén cerrados.',
+    cloudUpdateIntro:
+      'Hay una nueva versión del script Cloud 24h/24 disponible (elimina las etiquetas [gcalId] / [clientName] e incluye los horarios bloqueados). Cópielo y ejecútelo una vez en Supabase SQL Editor:',
     cloudSetupIntro:
       'Para recibir su notificación matinal a la hora exacta incluso con la aplicación cerrada, active una sola vez el planificador autónomo en su base de datos Supabase:',
     cloudStep1Btn: '1. Copiar script Cloud 24h/24',
@@ -164,12 +177,19 @@ const UI_TEXT = {
     cloudStep2Hint: 'Pegue el script en SQL Editor y haga clic en "Run".',
     cloudVerifyBtn: '3. Verificar activación',
     cloudVerifiedSuccess:
-      '¡Planificador Cloud 24h/24 detectado y activo! Recibirá sus notificaciones incluso con la app cerrada.',
+      '¡Planificador Cloud 24h/24 actualizado y activo! Recibirá sus notificaciones limpias con horarios bloqueados incluso con la app cerrada.',
+    cloudVerifiedNeedsUpdate:
+      'El planificador está activo pero aún usa la versión anterior. Pegue el nuevo script en Supabase > SQL Editor y pulse Run.',
     cloudVerifiedNotYet:
       'El planificador aún no se detecta. Asegúrese de haber pegado el script en Supabase > SQL Editor y pulsado Run.',
     previewTitle: 'Vista previa de la notificación de hoy',
-    patientCount: (count: number) => `${count} paciente${count > 1 ? 's' : ''}`,
-    noPatientsTitle: 'No hay pacientes programados hoy',
+    patientCount: (patients: number, blocked: number) => {
+      const parts: string[] = [];
+      if (patients > 0) parts.push(`${patients} paciente${patients > 1 ? 's' : ''}`);
+      if (blocked > 0) parts.push(`${blocked} bloqueado${blocked > 1 ? 's' : ''}`);
+      return parts.length > 0 ? parts.join(' • ') : '0 eventos';
+    },
+    noPatientsTitle: 'No hay eventos programados hoy',
     noPatientsDesc: (dateStr: string) =>
       `Para el ${dateStr || 'día de hoy'}, no se enviará ninguna notificación matinal.`,
     sendDigestBtn: 'Enviar el resumen de hoy',
@@ -193,7 +213,7 @@ const UI_TEXT = {
     scheduleTitle: 'Morning Schedule & Summary Content',
     scheduleSubtitle: 'Automatic silence on days with no scheduled patients.',
     activeRule:
-      'Active rule: the notification is sent if at least 1 patient appointment is scheduled for the day (and includes your blocked slots with their title / reason).',
+      'Active rule: the notification is sent whenever at least 1 patient appointment or blocked slot is scheduled for the day.',
     sendTimeLabel: 'Send time',
     timezoneLabel: 'Timezone',
     messageLangLabel: 'Message language',
@@ -213,8 +233,8 @@ const UI_TEXT = {
     recipientIdLabel: 'Recipient ID (Chat ID)',
     detectBtn: 'Auto-detect',
     lastStatusLabel: 'Last status',
-    statusSent: (count: number) => `✓ Sent (${count} patient${count > 1 ? 's' : ''})`,
-    statusSkipped: 'Skipped (0 patients that day)',
+    statusSent: (count: number) => `✓ Sent (${count} item${count > 1 ? 's' : ''})`,
+    statusSkipped: 'Skipped (0 events that day)',
     statusError: (err: string) => `Error: ${err}`,
     statusReady: 'Ready for next scheduled send',
     lastSentLabel: 'Last sent',
@@ -223,9 +243,12 @@ const UI_TEXT = {
     copyBtn: 'Copy',
     cloudCardTitle: '24/7 Automatic Delivery (When App is Closed)',
     cloudActiveBadge: '✓ Active 24/7',
+    cloudUpdateBadge: 'SQL update recommended',
     cloudPendingBadge: 'Activate (1-time setup)',
     cloudActiveDesc:
       'The Supabase Cloud Scheduler (pg_cron) is active 24/7: you will receive your morning summary at the scheduled time even when your app, browser, and computer are completely closed.',
+    cloudUpdateIntro:
+      'A new version of the 24/7 Cloud script is available (removes [gcalId] / [clientName] tags and includes blocked slots). Copy and run it once in Supabase SQL Editor:',
     cloudSetupIntro:
       'To receive your morning notification at the exact time even when the app is closed, enable the autonomous scheduler once in your Supabase database:',
     cloudStep1Btn: '1. Copy 24/7 Cloud Script',
@@ -234,12 +257,19 @@ const UI_TEXT = {
     cloudStep2Hint: 'Paste the script in SQL Editor and click "Run".',
     cloudVerifyBtn: '3. Verify activation',
     cloudVerifiedSuccess:
-      '24/7 Cloud Scheduler detected and active! You will receive notifications even when the app is closed.',
+      '24/7 Cloud Scheduler is up to date and active! You will receive clean notifications with blocked slots even when the app is closed.',
+    cloudVerifiedNeedsUpdate:
+      'Scheduler is active but still on the older version. Paste the new script in Supabase > SQL Editor and click Run.',
     cloudVerifiedNotYet:
       'Scheduler not detected yet. Make sure you pasted the script in Supabase > SQL Editor and clicked Run.',
     previewTitle: "Today's Notification Preview",
-    patientCount: (count: number) => `${count} patient${count > 1 ? 's' : ''}`,
-    noPatientsTitle: 'No patients scheduled today',
+    patientCount: (patients: number, blocked: number) => {
+      const parts: string[] = [];
+      if (patients > 0) parts.push(`${patients} patient${patients > 1 ? 's' : ''}`);
+      if (blocked > 0) parts.push(`${blocked} blocked`);
+      return parts.length > 0 ? parts.join(' • ') : '0 events';
+    },
+    noPatientsTitle: 'No events scheduled today',
     noPatientsDesc: (dateStr: string) =>
       `For ${dateStr || 'today'}, no morning notification will be sent.`,
     sendDigestBtn: "Send today's summary",
@@ -278,6 +308,7 @@ export default function TelegramSettingsPanel({ lang, onStatusChange }: Telegram
   const [showConnectionFields, setShowConnectionFields] = useState(false);
   const [copiedCron, setCopiedCron] = useState(false);
   const [cloudCronInstalled, setCloudCronInstalled] = useState(false);
+  const [cloudCronNeedsUpdate, setCloudCronNeedsUpdate] = useState(false);
   const [copiedCloudSql, setCopiedCloudSql] = useState(false);
   const [isCheckingCloudCron, setIsCheckingCloudCron] = useState(false);
 
@@ -355,7 +386,10 @@ export default function TelegramSettingsPanel({ lang, onStatusChange }: Telegram
             includeBlockedSlots: data.includeBlockedSlots !== false,
             timezone: data.timezone || 'Europe/Madrid',
           }),
-          checkCloudCronStatus().then((res) => setCloudCronInstalled(res.installed)),
+          checkCloudCronStatus().then((res) => {
+            setCloudCronInstalled(res.installed);
+            setCloudCronNeedsUpdate(res.needsUpdate);
+          }),
         ]);
       } catch (err) {
         console.error('Failed to load Notifications config:', err);
@@ -552,9 +586,14 @@ export default function TelegramSettingsPanel({ lang, onStatusChange }: Telegram
     try {
       const res = await checkCloudCronStatus();
       setCloudCronInstalled(res.installed);
+      setCloudCronNeedsUpdate(res.needsUpdate);
       setFeedback({
-        type: res.installed ? 'success' : 'info',
-        text: res.installed ? txt.cloudVerifiedSuccess : txt.cloudVerifiedNotYet,
+        type: res.installed && !res.needsUpdate ? 'success' : 'info',
+        text: res.installed
+          ? res.needsUpdate
+            ? txt.cloudVerifiedNeedsUpdate
+            : txt.cloudVerifiedSuccess
+          : txt.cloudVerifiedNotYet,
       });
     } finally {
       setIsCheckingCloudCron(false);
@@ -955,23 +994,50 @@ export default function TelegramSettingsPanel({ lang, onStatusChange }: Telegram
 
               <span
                 className={`px-3 py-1 rounded-full text-[11px] font-bold border ${
-                  cloudCronInstalled
+                  cloudCronInstalled && !cloudCronNeedsUpdate
                     ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
                     : 'bg-amber-50 text-amber-800 border-amber-200'
                 }`}
               >
-                {cloudCronInstalled ? txt.cloudActiveBadge : txt.cloudPendingBadge}
+                {cloudCronInstalled
+                  ? cloudCronNeedsUpdate
+                    ? txt.cloudUpdateBadge
+                    : txt.cloudActiveBadge
+                  : txt.cloudPendingBadge}
               </span>
             </div>
 
-            {cloudCronInstalled ? (
-              <div className="p-3.5 rounded-2xl bg-emerald-50/70 border border-emerald-200/70 flex items-start gap-2.5 text-xs text-emerald-900">
-                <CheckCircle2 size={16} className="text-emerald-600 shrink-0 mt-0.5" />
-                <span className="leading-relaxed">{txt.cloudActiveDesc}</span>
+            {cloudCronInstalled && !cloudCronNeedsUpdate ? (
+              <div className="space-y-2.5">
+                <div className="p-3.5 rounded-2xl bg-emerald-50/70 border border-emerald-200/70 flex items-start gap-2.5 text-xs text-emerald-900">
+                  <CheckCircle2 size={16} className="text-emerald-600 shrink-0 mt-0.5" />
+                  <span className="leading-relaxed">{txt.cloudActiveDesc}</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleCopyCloudSql}
+                    className="px-3 py-1.5 bg-secondary hover:bg-black/5 text-gray-700 rounded-xl text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer transition-all"
+                  >
+                    {copiedCloudSql ? <Check size={13} className="text-emerald-600" /> : <Copy size={13} />}
+                    <span>{copiedCloudSql ? txt.cloudStep1Copied : txt.cloudStep1Btn}</span>
+                  </button>
+                  <a
+                    href={SUPABASE_SQL_EDITOR_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-1.5 bg-secondary hover:bg-black/5 text-gray-700 rounded-xl text-[11px] font-semibold flex items-center gap-1.5 transition-all"
+                  >
+                    <ExternalLink size={13} />
+                    <span>{txt.cloudStep2Btn}</span>
+                  </a>
+                </div>
               </div>
             ) : (
               <div className="space-y-3">
-                <p className="text-xs text-gray-600 leading-relaxed">{txt.cloudSetupIntro}</p>
+                <p className="text-xs text-gray-600 leading-relaxed">
+                  {cloudCronNeedsUpdate ? txt.cloudUpdateIntro : txt.cloudSetupIntro}
+                </p>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <button
@@ -1019,7 +1085,10 @@ export default function TelegramSettingsPanel({ lang, onStatusChange }: Telegram
                 <h3 className="text-base font-serif font-bold text-primary">{txt.previewTitle}</h3>
               </div>
               <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-primary/10 text-primary">
-                {txt.patientCount(preview?.appointments.length || 0)}
+                {txt.patientCount(
+                  (preview?.appointments || []).filter((a) => a.eventType !== 'blocked').length,
+                  (preview?.appointments || []).filter((a) => a.eventType === 'blocked').length
+                )}
               </span>
             </div>
 
