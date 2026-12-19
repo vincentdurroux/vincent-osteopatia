@@ -6,8 +6,28 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { createClient } from '@supabase/supabase-js';
 
-const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
+
+function resolveServerPort(): number {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--port' && args[i + 1]) {
+      const p = Number(args[i + 1]);
+      if (!Number.isNaN(p) && p > 0) return p;
+    } else if (args[i].startsWith('--port=')) {
+      const p = Number(args[i].slice('--port='.length));
+      if (!Number.isNaN(p) && p > 0) return p;
+    }
+  }
+  const envPort = Number(process.env.PORT);
+  const nginxPort = Number(process.env.NGINX_PORT);
+  if (!IS_PROD && envPort && nginxPort && envPort === nginxPort) {
+    return Number(process.env.DEFAULT_APP_PORT) || 3000;
+  }
+  return envPort || Number(process.env.DEFAULT_APP_PORT) || 3000;
+}
+
+const PORT = resolveServerPort();
 
 // Supabase connection (same fallbacks as src/lib/supabase.ts)
 const DEFAULT_SUPABASE_URL = 'https://lnlemynayesjduntoran.supabase.co';
@@ -792,7 +812,9 @@ async function checkAndSendMorningDigest(options: {
 }
 
 async function startServer() {
-  await loadConfig();
+  // Initialize synchronously from local file/defaults so port binding is never blocked by remote network I/O
+  const localBootCfg = readLocalConfigFile();
+  cachedConfig = { ...defaultConfig(), ...(localBootCfg || {}) };
 
   const app = express();
   app.use(express.json());
@@ -1301,13 +1323,14 @@ async function startServer() {
   });
 
   // Vite dev middleware OR production static dist
+  let viteServer: Awaited<ReturnType<typeof import('vite')['createServer']>> | null = null;
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
+    viteServer = await createViteServer({
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
+    app.use(viteServer.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
@@ -1316,21 +1339,36 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[Server] Listening on http://0.0.0.0:${PORT} (${IS_PROD ? 'production' : 'development'})`);
   });
 
+  // Load remote Supabase config in the background after the server is already listening
+  loadConfig().catch(err => {
+    console.warn('[Notifications] Background config sync failed:', err);
+  });
+
   // Morning scheduler: checks every 30 seconds
-  setInterval(() => {
+  const schedulerInterval = setInterval(() => {
     checkAndSendMorningDigest({ enforceTimeWindow: true }).catch(err => {
       console.error('[Notifications Scheduler] Unexpected error:', err);
     });
   }, 30 * 1000);
 
   // Initial check 8 seconds after boot
-  setTimeout(() => {
+  const bootTimeout = setTimeout(() => {
     checkAndSendMorningDigest({ enforceTimeWindow: true }).catch(() => {});
   }, 8000);
+
+  const shutdown = () => {
+    clearInterval(schedulerInterval);
+    clearTimeout(bootTimeout);
+    viteServer?.close().catch(() => {});
+    httpServer.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 1500).unref();
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
 
 startServer().catch(err => {

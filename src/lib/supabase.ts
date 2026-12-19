@@ -1,5 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
-import { Client, ClientNote, Invoice, CalendarEvent, EventType, GoogleReview, ClinicalNoteDraftItem } from '../types';
+import { Client, ClientNote, Invoice, CalendarEvent, EventType, GoogleReview, ClinicalNoteDraftItem, GiftCard } from '../types';
 
 // Default Supabase project credentials as robust production fallback
 const DEFAULT_SUPABASE_URL = 'https://lnlemynayesjduntoran.supabase.co';
@@ -1659,13 +1659,30 @@ export const api = {
         const { data, error } = await supabase.from('client_notes').select('*').order('date', { ascending: false });
         if (!error && data) {
           const notes = data.map(mapNoteFromDB);
-          return notes.filter(n => !isDeletedTombstone('notes', n.id) && !n.id.startsWith('draft_') && !n.motif?.startsWith('[BROUILLON]'));
+          return notes.filter(
+            n =>
+              !isDeletedTombstone('notes', n.id) &&
+              !n.id.startsWith('draft_') &&
+              !n.motif?.startsWith('[BROUILLON]') &&
+              !n.id.startsWith('giftcard_') &&
+              !n.motif?.startsWith('[TARJETA_REGALO]') &&
+              !n.id.startsWith('gcal_deleted_') &&
+              !n.motif?.startsWith('[GCAL_DELETED]')
+          );
         }
       } catch (err) {
         console.warn('Supabase getAllNotes exception:', err);
       }
     }
-    const localNotes = loadLocal('notes', mockNotes).filter(n => !n.id.startsWith('draft_') && !n.motif?.startsWith('[BROUILLON]'));
+    const localNotes = loadLocal('notes', mockNotes).filter(
+      n =>
+        !n.id.startsWith('draft_') &&
+        !n.motif?.startsWith('[BROUILLON]') &&
+        !n.id.startsWith('giftcard_') &&
+        !n.motif?.startsWith('[TARJETA_REGALO]') &&
+        !n.id.startsWith('gcal_deleted_') &&
+        !n.motif?.startsWith('[GCAL_DELETED]')
+    );
     return localNotes.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
   },
 
@@ -1676,19 +1693,46 @@ export const api = {
         
         if (!error && data && data.length > 0) {
           const notes = data.map(mapNoteFromDB);
-          return notes.filter(n => !isDeletedTombstone('notes', n.id) && !n.id.startsWith('draft_') && !n.motif?.startsWith('[BROUILLON]'));
+          return notes.filter(
+            n =>
+              !isDeletedTombstone('notes', n.id) &&
+              !n.id.startsWith('draft_') &&
+              !n.motif?.startsWith('[BROUILLON]') &&
+              !n.id.startsWith('giftcard_') &&
+              !n.motif?.startsWith('[TARJETA_REGALO]') &&
+              !n.id.startsWith('gcal_deleted_') &&
+              !n.motif?.startsWith('[GCAL_DELETED]')
+          );
         }
 
         const res = await supabase.from('client_notes').select('*').eq('clientId', clientId).order('date', { ascending: false });
         if (!res.error && res.data) {
           const notes = res.data.map(mapNoteFromDB);
-          return notes.filter(n => !isDeletedTombstone('notes', n.id) && !n.id.startsWith('draft_') && !n.motif?.startsWith('[BROUILLON]'));
+          return notes.filter(
+            n =>
+              !isDeletedTombstone('notes', n.id) &&
+              !n.id.startsWith('draft_') &&
+              !n.motif?.startsWith('[BROUILLON]') &&
+              !n.id.startsWith('giftcard_') &&
+              !n.motif?.startsWith('[TARJETA_REGALO]') &&
+              !n.id.startsWith('gcal_deleted_') &&
+              !n.motif?.startsWith('[GCAL_DELETED]')
+          );
         }
       } catch (err) {
         console.warn('Supabase getClientNotes exception:', err);
       }
     }
-    const localNotes = loadLocal('notes', mockNotes).filter(n => n.clientId === clientId && !n.id.startsWith('draft_') && !n.motif?.startsWith('[BROUILLON]'));
+    const localNotes = loadLocal('notes', mockNotes).filter(
+      n =>
+        n.clientId === clientId &&
+        !n.id.startsWith('draft_') &&
+        !n.motif?.startsWith('[BROUILLON]') &&
+        !n.id.startsWith('giftcard_') &&
+        !n.motif?.startsWith('[TARJETA_REGALO]') &&
+        !n.id.startsWith('gcal_deleted_') &&
+        !n.motif?.startsWith('[GCAL_DELETED]')
+    );
     return localNotes.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
   },
 
@@ -1863,64 +1907,75 @@ export const api = {
   // ==========================================
   // MULTI-DEVICE CLINICAL NOTE DRAFTS
   // ==========================================
-  async getRemoteDrafts(): Promise<Record<string, ClinicalNoteDraftItem>> {
-    if (isSupabaseConfigured && supabase) {
-      try {
-        const { data, error } = await supabase.from('client_notes').select('*').like('id', 'draft_%');
-        if (!error && data) {
-          const drafts: Record<string, ClinicalNoteDraftItem> = {};
-          data.forEach((row: any) => {
-            try {
-              let parsedMeta: any = {};
-              if (row.content && typeof row.content === 'string' && row.content.trim().startsWith('{')) {
-                try { parsedMeta = JSON.parse(row.content); } catch {}
-              }
-              const rawMotif = (row.motif || '').replace(/^\[BROUILLON\]\s*/i, '');
-              const clientId = String(row.clientId || row.client_id || parsedMeta.clientId || '');
-              const eventId = row.eventId || row.event_id || parsedMeta.eventId || '';
-              const draftDate = (parsedMeta.date || (row.date ? row.date.split('T')[0] : new Date().toISOString().split('T')[0])).split('T')[0];
-              const key =
-                parsedMeta.draftKey ||
-                (eventId
-                  ? `${clientId}::evt_${eventId}::date_${draftDate}`
-                  : `${clientId}::date_${draftDate}`);
-
-              if (clientId && (row.anamnese?.trim() || row.treatment?.trim())) {
-                drafts[key] = {
-                  clientId,
-                  clientName: parsedMeta.clientName || '',
-                  anamnese: row.anamnese || '',
-                  treatment: row.treatment || '',
-                  category: (parsedMeta.category || row.category || 'treatment') as ClientNote['category'],
-                  date: draftDate,
-                  motif: rawMotif,
-                  eventId: eventId || undefined,
-                  updatedAt: parsedMeta.updatedAt || new Date(row.date || Date.now()).getTime(),
-                };
-              }
-            } catch (e) {
-              console.warn('Failed to parse remote draft row:', e);
-            }
-          });
-          return drafts;
-        }
-      } catch (err) {
-        console.warn('Supabase getRemoteDrafts exception:', err);
+  async getRemoteDrafts(): Promise<Record<string, ClinicalNoteDraftItem> | null> {
+    if (!isSupabaseConfigured || !supabase) return null;
+    try {
+      const { data, error } = await supabase.from('client_notes').select('*').like('id', 'draft_%');
+      if (error || !data) {
+        if (error) console.warn('Supabase getRemoteDrafts error:', error);
+        return null;
       }
+
+      const drafts: Record<string, ClinicalNoteDraftItem> = {};
+      data.forEach((row: any) => {
+        try {
+          let parsedMeta: any = {};
+          if (row.content && typeof row.content === 'string' && row.content.trim().startsWith('{')) {
+            try { parsedMeta = JSON.parse(row.content); } catch {}
+          }
+          const rawMotif = (row.motif || '').replace(/^\[BROUILLON\]\s*/i, '');
+          const clientId = String(row.clientId || row.client_id || parsedMeta.clientId || '');
+          const eventId = String(row.eventId || row.event_id || parsedMeta.eventId || '').trim();
+          const draftDate = (parsedMeta.date || (row.date ? String(row.date).split('T')[0] : new Date().toISOString().split('T')[0])).split('T')[0];
+          const key =
+            parsedMeta.draftKey ||
+            (eventId
+              ? `${clientId}::evt_${eventId}::date_${draftDate}`
+              : `${clientId}::date_${draftDate}`);
+
+          if (clientId && (row.anamnese?.trim() || row.treatment?.trim())) {
+            const incomingUpdatedAt = parsedMeta.updatedAt || new Date(row.date || Date.now()).getTime();
+            const existing = drafts[key];
+            if (!existing || incomingUpdatedAt >= (existing.updatedAt || 0)) {
+              drafts[key] = {
+                clientId,
+                clientName: parsedMeta.clientName || '',
+                anamnese: row.anamnese || '',
+                treatment: row.treatment || '',
+                category: (parsedMeta.category || row.category || 'treatment') as ClientNote['category'],
+                date: draftDate,
+                motif: rawMotif,
+                eventId: eventId || undefined,
+                updatedAt: incomingUpdatedAt,
+                remoteId: String(row.id),
+                pendingSync: false,
+              };
+            }
+          }
+        } catch (e) {
+          console.warn('Failed to parse remote draft row:', e);
+        }
+      });
+      return drafts;
+    } catch (err) {
+      console.warn('Supabase getRemoteDrafts exception:', err);
+      return null;
     }
-    return {};
   },
 
-  async saveRemoteDraft(draft: ClinicalNoteDraftItem): Promise<boolean> {
-    if (!isSupabaseConfigured || !supabase || !draft.clientId) return false;
-    if (!draft.anamnese?.trim() && !draft.treatment?.trim()) return false;
+  async saveRemoteDraft(draft: ClinicalNoteDraftItem): Promise<string | null> {
+    if (!isSupabaseConfigured || !supabase || !draft.clientId) return null;
+    if (!draft.anamnese?.trim() && !draft.treatment?.trim()) return null;
     try {
       const cleanDate = (draft.date || new Date().toISOString()).split('T')[0];
-      const draftId = draft.eventId
-        ? `draft_${draft.clientId}_${draft.eventId}`
-        : `draft_${draft.clientId}_date_${cleanDate}`;
-      const draftKey = draft.eventId
-        ? `${draft.clientId}::evt_${draft.eventId}::date_${cleanDate}`
+      const cleanEventId = (draft.eventId || '').trim();
+      const draftId =
+        draft.remoteId ||
+        (cleanEventId
+          ? `draft_${draft.clientId}_${cleanEventId}`
+          : `draft_${draft.clientId}_date_${cleanDate}`);
+      const draftKey = cleanEventId
+        ? `${draft.clientId}::evt_${cleanEventId}::date_${cleanDate}`
         : `${draft.clientId}::date_${cleanDate}`;
 
       const contentPayload = JSON.stringify({
@@ -1928,7 +1983,7 @@ export const api = {
         draftKey,
         clientId: draft.clientId,
         clientName: draft.clientName || '',
-        eventId: draft.eventId || '',
+        eventId: cleanEventId,
         date: cleanDate,
         category: draft.category || 'treatment',
         updatedAt: draft.updatedAt || Date.now(),
@@ -1949,70 +2004,101 @@ export const api = {
         ...basePayload,
         client_id: draft.clientId,
       });
-      if (!r1.error) return true;
+      if (!r1.error) return draftId;
 
       const r2 = await supabase.from('client_notes').upsert({
         ...basePayload,
         clientId: draft.clientId,
       });
-      if (!r2.error) return true;
+      if (!r2.error) return draftId;
 
       const r3 = await supabase.from('client_notes').upsert(basePayload);
-      return !r3.error;
+      if (!r3.error) return draftId;
+
+      console.warn('Supabase saveRemoteDraft failed:', r1.error, r2.error, r3.error);
+      return null;
     } catch (err) {
       console.warn('Supabase saveRemoteDraft exception:', err);
-      return false;
+      return null;
     }
   },
 
-  async deleteRemoteDraft(clientId: string, eventId?: string, date?: string): Promise<boolean> {
-    if (!isSupabaseConfigured || !supabase || !clientId) return false;
+  async deleteRemoteDraft(
+    clientId: string,
+    eventId?: string,
+    date?: string,
+    remoteId?: string
+  ): Promise<boolean> {
+    if (!isSupabaseConfigured || !supabase || (!clientId && !remoteId)) return false;
     try {
       const cleanDate = (date || '').split('T')[0];
-      const candidateIds: string[] = [];
-      if (eventId) {
-        candidateIds.push(`draft_${clientId}_${eventId}`);
+      const cleanEventId = (eventId || '').trim();
+      const candidateIds = new Set<string>();
+      if (remoteId) {
+        candidateIds.add(remoteId);
       }
-      if (cleanDate) {
-        candidateIds.push(`draft_${clientId}_date_${cleanDate}`);
-      }
-      if (!eventId && !cleanDate) {
-        candidateIds.push(`draft_${clientId}`);
+      if (clientId) {
+        if (cleanEventId) {
+          candidateIds.add(`draft_${clientId}_${cleanEventId}`);
+        }
+        if (cleanDate) {
+          candidateIds.add(`draft_${clientId}_date_${cleanDate}`);
+        }
+        if (!cleanEventId && !cleanDate) {
+          candidateIds.add(`draft_${clientId}`);
+        }
       }
 
-      if (candidateIds.length > 0) {
-        await supabase.from('client_notes').delete().in('id', candidateIds);
+      if (candidateIds.size > 0) {
+        const { error: delErr } = await supabase
+          .from('client_notes')
+          .delete()
+          .in('id', Array.from(candidateIds));
+        if (delErr) {
+          console.warn('Supabase deleteRemoteDraft direct delete error:', delErr);
+        }
       }
 
-      // Also clean up any draft rows matching this clientId + eventId/date without assuming clientId vs client_id column name
-      const { data } = await supabase
+      // Also clean up any draft rows matching this clientId + eventId/date (handles legacy or mismatched IDs)
+      const { data, error: selectErr } = await supabase
         .from('client_notes')
         .select('*')
         .like('id', 'draft_%');
 
-      if (data && data.length > 0) {
+      if (!selectErr && data && data.length > 0) {
         const idsToDelete: string[] = [];
         for (const row of data) {
+          if (remoteId && String(row.id) === remoteId) {
+            idsToDelete.push(row.id);
+            continue;
+          }
           let meta: any = {};
           if (row.content && typeof row.content === 'string' && row.content.trim().startsWith('{')) {
             try { meta = JSON.parse(row.content); } catch {}
           }
           const rowClientId = String(row.client_id || row.clientId || meta.clientId || '');
-          if (rowClientId !== clientId && !String(row.id).startsWith(`draft_${clientId}`)) continue;
+          if (clientId && rowClientId !== clientId && !String(row.id).startsWith(`draft_${clientId}`)) continue;
 
-          const rowEventId = meta.eventId || row.event_id || row.eventId || '';
+          const rowEventId = String(meta.eventId || row.event_id || row.eventId || '').trim();
           const rowDate = (meta.date || (row.date ? String(row.date).split('T')[0] : '')).split('T')[0];
 
-          if (eventId && rowEventId === eventId) {
+          if (cleanEventId && rowEventId === cleanEventId) {
             idsToDelete.push(row.id);
-          } else if (cleanDate && rowDate === cleanDate && (!eventId || !rowEventId || rowEventId === eventId)) {
+          } else if (cleanDate && rowDate === cleanDate && (!cleanEventId || !rowEventId || rowEventId === cleanEventId)) {
             idsToDelete.push(row.id);
-          } else if (!eventId && !cleanDate) {
+          } else if (!cleanEventId && !cleanDate && clientId) {
             idsToDelete.push(row.id);
           }
         }
         if (idsToDelete.length > 0) {
-          await supabase.from('client_notes').delete().in('id', idsToDelete);
+          const { error: delMatchErr } = await supabase
+            .from('client_notes')
+            .delete()
+            .in('id', idsToDelete);
+          if (delMatchErr) {
+            console.warn('Supabase deleteRemoteDraft scan delete error:', delMatchErr);
+            return false;
+          }
         }
       }
       return true;
@@ -2148,15 +2234,16 @@ export const api = {
         let validClientId: string | null = null;
         if (newInvoice.clientId && UUID_REGEX.test(newInvoice.clientId)) {
           validClientId = newInvoice.clientId;
-        } else if (newInvoice.clientName) {
-          // Look up if client has a matching UUID in Supabase
+        } else if (newInvoice.clientName && !String(newInvoice.description || '').toLowerCase().includes('tarjeta regalo')) {
           try {
-            const { data: dbClients } = await supabase.from('clients').select('id, firstName, lastName');
+            const { data: dbClients } = await supabase.from('clients').select('id, name, firstName, lastName');
             if (dbClients) {
-              const cleanTarget = newInvoice.clientName.toLowerCase().replace(/[^a-z0-9]/g, '');
+              const cleanTarget = newInvoice.clientName.trim().toLowerCase().replace(/\s+/g, ' ');
               const matched = dbClients.find(c => {
-                const full = `${c.firstName || ''} ${c.lastName || ''}`.toLowerCase().replace(/[^a-z0-9]/g, '');
-                return full.includes(cleanTarget) || cleanTarget.includes(full);
+                const full1 = `${c.firstName || ''} ${c.lastName || ''}`.trim().toLowerCase().replace(/\s+/g, ' ');
+                const full2 = `${c.lastName || ''} ${c.firstName || ''}`.trim().toLowerCase().replace(/\s+/g, ' ');
+                const full3 = String(c.name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+                return cleanTarget && (full1 === cleanTarget || full2 === cleanTarget || full3 === cleanTarget);
               });
               if (matched) validClientId = matched.id;
             }
@@ -2263,14 +2350,16 @@ export const api = {
         let validClientId: string | null = null;
         if (normalizedInvoice.clientId && UUID_REGEX.test(normalizedInvoice.clientId)) {
           validClientId = normalizedInvoice.clientId;
-        } else if (normalizedInvoice.clientName) {
+        } else if (normalizedInvoice.clientName && !String(normalizedInvoice.description || '').toLowerCase().includes('tarjeta regalo')) {
           try {
-            const { data: dbClients } = await supabase.from('clients').select('id, firstName, lastName');
+            const { data: dbClients } = await supabase.from('clients').select('id, name, firstName, lastName');
             if (dbClients) {
-              const cleanTarget = normalizedInvoice.clientName.toLowerCase().replace(/[^a-z0-9]/g, '');
+              const cleanTarget = normalizedInvoice.clientName.trim().toLowerCase().replace(/\s+/g, ' ');
               const matched = dbClients.find(c => {
-                const full = `${c.firstName || ''} ${c.lastName || ''}`.toLowerCase().replace(/[^a-z0-9]/g, '');
-                return full.includes(cleanTarget) || cleanTarget.includes(full);
+                const full1 = `${c.firstName || ''} ${c.lastName || ''}`.trim().toLowerCase().replace(/\s+/g, ' ');
+                const full2 = `${c.lastName || ''} ${c.firstName || ''}`.trim().toLowerCase().replace(/\s+/g, ' ');
+                const full3 = String(c.name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+                return cleanTarget && (full1 === cleanTarget || full2 === cleanTarget || full3 === cleanTarget);
               });
               if (matched) validClientId = matched.id;
             }
@@ -2638,16 +2727,13 @@ export const api = {
   },
 
   async deleteLocalEvent(id: string): Promise<boolean> {
-    const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
     addDeletedTombstone('events', id);
 
-    if (isSupabaseConfigured && supabase) {
+    if (isSupabaseConfigured && supabase && id) {
       try {
-        if (UUID_REGEX.test(id)) {
-          const { error } = await supabase.from('calendar_events').delete().eq('id', id);
-          if (error && (error.message?.includes('relation') || error.code === '42P01')) {
-            await supabase.from('events').delete().eq('id', id);
-          }
+        const { error } = await supabase.from('calendar_events').delete().eq('id', id);
+        if (error && (error.message?.includes('relation') || error.code === '42P01')) {
+          await supabase.from('events').delete().eq('id', id);
         }
       } catch (err) {
         console.warn('Supabase deleteLocalEvent exception:', err);
@@ -2658,6 +2744,166 @@ export const api = {
     const filtered = current.filter(e => e.id !== id);
     saveLocal('events', filtered);
     return true;
+  },
+
+  async getDeletedCalendarTombstones(): Promise<
+    Array<{
+      eventId?: string;
+      googleEventId?: string;
+      start?: string;
+      summary?: string;
+      clientName?: string;
+      deletedAt: number;
+      pendingRemoteDelete?: boolean;
+    }>
+  > {
+    const MAX_AGE_MS = 180 * 24 * 60 * 60 * 1000;
+    const cutoff = Date.now() - MAX_AGE_MS;
+
+    const localList = loadLocal<any>('gcal_deleted_events', []).filter(
+      t => t && Number(t.deletedAt || 0) >= cutoff
+    );
+
+    let remoteList: any[] = [];
+    if (isSupabaseConfigured && supabase) {
+      try {
+        const { data, error } = await supabase
+          .from('client_notes')
+          .select('content')
+          .eq('id', 'gcal_deleted_events')
+          .maybeSingle();
+        if (!error && data?.content) {
+          const parsed = JSON.parse(data.content);
+          if (Array.isArray(parsed)) {
+            remoteList = parsed.filter(t => t && Number(t.deletedAt || 0) >= cutoff);
+          }
+        }
+      } catch (err) {
+        console.warn('Supabase getDeletedCalendarTombstones exception:', err);
+      }
+    }
+
+    const mergedMap = new Map<string, any>();
+    const keyOf = (t: any) =>
+      String(
+        (t.googleEventId || '').replace(/@google\.com$/i, '').trim() ||
+          t.eventId ||
+          `${t.start || ''}_${(t.clientName || t.summary || '').trim().toLowerCase()}`
+      );
+
+    for (const item of [...localList, ...remoteList]) {
+      const k = keyOf(item);
+      if (!k) continue;
+      const existing = mergedMap.get(k);
+      if (!existing) {
+        mergedMap.set(k, item);
+      } else {
+        // Keep the most recent metadata; if either copy confirmed synced (false) after deletion, prefer synced
+        const newer = (item.deletedAt || 0) >= (existing.deletedAt || 0) ? item : existing;
+        mergedMap.set(k, {
+          ...existing,
+          ...newer,
+          pendingRemoteDelete:
+            item.pendingRemoteDelete === false || existing.pendingRemoteDelete === false
+              ? false
+              : Boolean(newer.pendingRemoteDelete),
+        });
+      }
+    }
+
+    const merged = Array.from(mergedMap.values())
+      .sort((a, b) => (b.deletedAt || 0) - (a.deletedAt || 0))
+      .slice(0, 300);
+
+    saveLocal('gcal_deleted_events', merged);
+    return merged;
+  },
+
+  async recordDeletedCalendarEvent(
+    event: Partial<CalendarEvent>,
+    pendingRemoteDelete: boolean
+  ): Promise<void> {
+    const cleanGoogleId = event.googleEventId
+      ? String(event.googleEventId).replace(/@google\.com$/i, '').trim()
+      : undefined;
+    if (event.id) addDeletedTombstone('events', event.id);
+    if (cleanGoogleId) addDeletedTombstone('events', cleanGoogleId);
+
+    const existing = await this.getDeletedCalendarTombstones();
+    const entry = {
+      eventId: event.id,
+      googleEventId: cleanGoogleId,
+      start: event.start,
+      summary: event.summary,
+      clientName: event.clientName,
+      deletedAt: Date.now(),
+      pendingRemoteDelete,
+    };
+
+    const filtered = existing.filter(t => {
+      if (cleanGoogleId && t.googleEventId && t.googleEventId === cleanGoogleId) return false;
+      if (event.id && t.eventId && t.eventId === event.id) return false;
+      return true;
+    });
+    const nextList = [entry, ...filtered].slice(0, 300);
+    saveLocal('gcal_deleted_events', nextList);
+
+    if (isSupabaseConfigured && supabase) {
+      try {
+        await supabase.from('client_notes').upsert({
+          id: 'gcal_deleted_events',
+          date: new Date().toISOString(),
+          motif: '[GCAL_DELETED] Tombstones Google Calendar',
+          anamnese: '',
+          treatment: '',
+          content: JSON.stringify(nextList),
+          category: 'general',
+        });
+      } catch (err) {
+        console.warn('Supabase recordDeletedCalendarEvent exception:', err);
+      }
+    }
+  },
+
+  async markDeletedCalendarEventSynced(target: {
+    eventId?: string;
+    googleEventId?: string;
+    start?: string;
+  }): Promise<void> {
+    const cleanGoogleId = target.googleEventId
+      ? String(target.googleEventId).replace(/@google\.com$/i, '').trim()
+      : undefined;
+    const existing = await this.getDeletedCalendarTombstones();
+    let changed = false;
+    const nextList = existing.map(t => {
+      const sameGoogle = Boolean(cleanGoogleId && t.googleEventId === cleanGoogleId);
+      const sameId = Boolean(target.eventId && t.eventId === target.eventId);
+      const sameStart = Boolean(target.start && t.start === target.start);
+      if ((sameGoogle || sameId || sameStart) && t.pendingRemoteDelete) {
+        changed = true;
+        return { ...t, pendingRemoteDelete: false };
+      }
+      return t;
+    });
+
+    if (!changed) return;
+    saveLocal('gcal_deleted_events', nextList);
+
+    if (isSupabaseConfigured && supabase) {
+      try {
+        await supabase.from('client_notes').upsert({
+          id: 'gcal_deleted_events',
+          date: new Date().toISOString(),
+          motif: '[GCAL_DELETED] Tombstones Google Calendar',
+          anamnese: '',
+          treatment: '',
+          content: JSON.stringify(nextList),
+          category: 'general',
+        });
+      } catch (err) {
+        console.warn('Supabase markDeletedCalendarEventSynced exception:', err);
+      }
+    }
   },
 
   // ==========================================
@@ -2723,6 +2969,130 @@ export const api = {
     const current = loadLocal<GoogleReview>('google_reviews', []);
     const filtered = current.filter(r => r.id !== id);
     saveLocal('google_reviews', filtered);
+    return true;
+  },
+
+  // ==========================================
+  // GIFT CARDS (TARJETAS REGALO - SOLO ESPAÑOL)
+  // ==========================================
+  async getGiftCards(): Promise<GiftCard[]> {
+    const parseGiftCardRow = (row: any): GiftCard | null => {
+      try {
+        if (!row?.content || typeof row.content !== 'string') return null;
+        const parsed = JSON.parse(row.content);
+        if (!parsed || !parsed.code) return null;
+        const cleanId = String(parsed.id || String(row.id || '').replace(/^giftcard_/, ''));
+        return {
+          id: cleanId,
+          code: String(parsed.code),
+          recipientName: String(parsed.recipientName || ''),
+          senderName: String(parsed.senderName || ''),
+          serviceType: parsed.serviceType || 'single',
+          serviceLabel: String(parsed.serviceLabel || '1 Sesión de Osteopatía'),
+          sessionsCount: Number(parsed.sessionsCount) || 1,
+          amount: Number(parsed.amount) || 60,
+          showPrice: parsed.showPrice !== undefined ? Boolean(parsed.showPrice) : false,
+          personalMessage: String(parsed.personalMessage || ''),
+          issueDate: String(parsed.issueDate || new Date().toISOString().split('T')[0]).split('T')[0],
+          expiryDate: String(parsed.expiryDate || '').split('T')[0],
+          theme: parsed.theme || 'terracotta',
+          status: parsed.status || 'active',
+          redeemedAt: parsed.redeemedAt || undefined,
+          notes: parsed.notes || undefined,
+          invoiceId: parsed.invoiceId || undefined,
+          invoiceNumber: parsed.invoiceNumber || undefined,
+          buyerClientId: parsed.buyerClientId || undefined,
+          paymentMethod: parsed.paymentMethod || 'card',
+          paymentStatus: parsed.paymentStatus || 'paid',
+          paymentDate: parsed.paymentDate ? String(parsed.paymentDate).split('T')[0] : undefined,
+          syncWithBilling: parsed.syncWithBilling !== undefined ? Boolean(parsed.syncWithBilling) : true,
+          createdAt: parsed.createdAt || row.date || new Date().toISOString(),
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    if (isSupabaseConfigured && supabase) {
+      try {
+        const { data, error } = await supabase
+          .from('client_notes')
+          .select('*')
+          .like('id', 'giftcard_%')
+          .order('date', { ascending: false });
+
+        if (!error && data) {
+          const cards = data
+            .map(parseGiftCardRow)
+            .filter((c): c is GiftCard => Boolean(c) && !isDeletedTombstone('gift_cards', c!.id, c!.code));
+          return cards.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        }
+      } catch (err) {
+        console.warn('Supabase getGiftCards exception:', err);
+      }
+    }
+
+    const local = loadLocal<GiftCard>('gift_cards', []);
+    return local.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  },
+
+  async saveGiftCard(card: GiftCard): Promise<GiftCard> {
+    const cleanId = card.id.replace(/^giftcard_/, '') || crypto.randomUUID();
+    const normalizedCard: GiftCard = {
+      ...card,
+      id: cleanId,
+      issueDate: (card.issueDate || new Date().toISOString().split('T')[0]).split('T')[0],
+      expiryDate: (card.expiryDate || '').split('T')[0],
+      createdAt: card.createdAt || new Date().toISOString(),
+    };
+
+    removeDeletedTombstone('gift_cards', normalizedCard.id, normalizedCard.code);
+
+    if (isSupabaseConfigured && supabase) {
+      try {
+        const rowId = `giftcard_${normalizedCard.id}`;
+        const payload = {
+          id: rowId,
+          date: `${normalizedCard.issueDate}T12:00:00.000Z`,
+          motif: `[TARJETA_REGALO] ${normalizedCard.code} - ${normalizedCard.recipientName || 'Sin destinatario'}`,
+          anamnese: normalizedCard.recipientName || '',
+          treatment: normalizedCard.serviceLabel || '',
+          content: JSON.stringify(normalizedCard),
+          category: 'general',
+        };
+        const { error } = await supabase.from('client_notes').upsert(payload);
+        if (error) {
+          console.warn('Supabase saveGiftCard error:', error);
+        }
+      } catch (err) {
+        console.warn('Supabase saveGiftCard exception:', err);
+      }
+    }
+
+    const current = loadLocal<GiftCard>('gift_cards', []);
+    const idx = current.findIndex(c => c.id === normalizedCard.id);
+    if (idx !== -1) current[idx] = normalizedCard;
+    else current.unshift(normalizedCard);
+    saveLocal('gift_cards', current);
+    return normalizedCard;
+  },
+
+  async deleteGiftCard(id: string, code?: string): Promise<boolean> {
+    const cleanId = id.replace(/^giftcard_/, '');
+    addDeletedTombstone('gift_cards', cleanId);
+    if (code) addDeletedTombstone('gift_cards', code);
+
+    if (isSupabaseConfigured && supabase) {
+      try {
+        await supabase.from('client_notes').delete().in('id', [`giftcard_${cleanId}`, cleanId]);
+      } catch (err) {
+        console.warn('Supabase deleteGiftCard exception:', err);
+      }
+    }
+
+    const current = loadLocal<GiftCard>('gift_cards', []);
+    const filtered = current.filter(c => c.id !== cleanId);
+    saveLocal('gift_cards', filtered);
     return true;
   }
 };

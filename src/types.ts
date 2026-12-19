@@ -42,6 +42,8 @@ export interface ClinicalNoteDraftItem {
   motif: string;
   eventId?: string;
   updatedAt: number;
+  remoteId?: string;
+  pendingSync?: boolean;
 }
 
 export interface Invoice {
@@ -57,7 +59,7 @@ export interface Invoice {
   discountType?: 'custom' | 'none' | 'bono';
   discountLabel?: string;
   status: 'paid' | 'pending';
-  paymentMethod?: 'cash' | 'card' | 'transfer' | 'not_applicable';
+  paymentMethod?: 'cash' | 'card' | 'transfer' | 'gift_card' | 'not_applicable';
   description: string;
   language?: 'fr' | 'en' | 'es';
   noteId?: string;
@@ -140,3 +142,35 @@ export interface TelegramPreviewResponse {
   appointments: TelegramAppointmentItem[];
   messageText: string;
 }
+
+export type GiftCardTheme = 'terracotta' | 'ivory' | 'espresso';
+export type GiftCardServiceType = 'single' | 'bono3' | 'bono5' | 'custom';
+export type GiftCardStatus = 'active' | 'redeemed' | 'cancelled';
+
+export interface GiftCard {
+  id: string;
+  code: string;
+  recipientName: string;
+  senderName: string;
+  serviceType: GiftCardServiceType;
+  serviceLabel: string;
+  sessionsCount: number;
+  amount: number;
+  showPrice: boolean;
+  personalMessage: string;
+  issueDate: string;
+  expiryDate: string;
+  theme: GiftCardTheme;
+  status: GiftCardStatus;
+  redeemedAt?: string;
+  notes?: string;
+  invoiceId?: string;
+  invoiceNumber?: string;
+  buyerClientId?: string;
+  paymentMethod?: 'card' | 'cash' | 'transfer';
+  paymentStatus?: 'paid' | 'pending';
+  paymentDate?: string;
+  syncWithBilling?: boolean;
+  createdAt: string;
+}
+

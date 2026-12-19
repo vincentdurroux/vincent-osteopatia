@@ -373,6 +373,109 @@ export const calendarApi = {
     };
   },
 
+  async findRemoteEventId(
+    accessToken: string,
+    googleEventId?: string,
+    event?: Partial<CalendarEvent>
+  ): Promise<string | null> {
+    const cleanId = (googleEventId || '').trim();
+    const stripGoogleDomain = (id: string) => id.replace(/@google\.com$/i, '').trim();
+
+    // 1. Try lookup by iCalUID (covers events originally imported from .ics feeds)
+    if (cleanId) {
+      const uidCandidates = Array.from(
+        new Set([
+          cleanId,
+          cleanId.includes('@') ? stripGoogleDomain(cleanId) : `${cleanId}@google.com`,
+        ])
+      );
+      for (const uid of uidCandidates) {
+        const res = await fetch(
+          `${GCAL_BASE_URL}?iCalUID=${encodeURIComponent(uid)}&showDeleted=false&maxResults=10`,
+          {
+            method: 'GET',
+            cache: 'no-store',
+            headers: { Authorization: `Bearer ${accessToken}` },
+          }
+        );
+        if (res.status === 401 || res.status === 403) {
+          cachedAccessToken = null;
+          throw new Error('TOKEN_EXPIRED');
+        }
+        if (res.ok) {
+          const data = await res.json();
+          const activeItem = (data.items || []).find((it: any) => it?.id && it.status !== 'cancelled');
+          if (activeItem?.id) {
+            return String(activeItem.id);
+          }
+        }
+      }
+    }
+
+    // 2. Fallback lookup by time window (±5 min) matching vincentEventId or title/clientName
+    if (event?.start) {
+      const startMs = new Date(event.start).getTime();
+      if (!isNaN(startMs)) {
+        const timeMin = new Date(startMs - 5 * 60 * 1000).toISOString();
+        const timeMax = new Date(startMs + 5 * 60 * 1000).toISOString();
+        const res = await fetch(
+          `${GCAL_BASE_URL}?singleEvents=true&showDeleted=false&timeMin=${encodeURIComponent(
+            timeMin
+          )}&timeMax=${encodeURIComponent(timeMax)}&maxResults=50`,
+          {
+            method: 'GET',
+            cache: 'no-store',
+            headers: { Authorization: `Bearer ${accessToken}` },
+          }
+        );
+        if (res.status === 401 || res.status === 403) {
+          cachedAccessToken = null;
+          throw new Error('TOKEN_EXPIRED');
+        }
+        if (res.ok) {
+          const data = await res.json();
+          const items: any[] = Array.isArray(data.items) ? data.items : [];
+          const normSummary = (event.summary || '').trim().toLowerCase();
+          const normClient = (event.clientName || '').trim().toLowerCase();
+          const normCleanId = cleanId ? stripGoogleDomain(cleanId).toLowerCase() : '';
+
+          for (const item of items) {
+            if (!item?.id || item.status === 'cancelled') continue;
+            const priv = item.extendedProperties?.private || {};
+            if (event.id && priv.vincentEventId && priv.vincentEventId === event.id) {
+              return String(item.id);
+            }
+            const itemCleanIcal = item.iCalUID ? stripGoogleDomain(String(item.iCalUID)).toLowerCase() : '';
+            if (
+              normCleanId &&
+              (String(item.id).toLowerCase() === normCleanId || itemCleanIcal === normCleanId)
+            ) {
+              return String(item.id);
+            }
+            const itemStartStr = normalizeGoogleDateTime(item.start, false);
+            const itemStartMs = itemStartStr ? new Date(itemStartStr).getTime() : NaN;
+            if (!isNaN(itemStartMs) && Math.abs(itemStartMs - startMs) <= 120_000) {
+              const itemSummary = String(item.summary || '').replace(/^🔒\s*/, '').trim().toLowerCase();
+              const itemHead = itemSummary.includes(' — ')
+                ? itemSummary.split(' — ')[0].trim()
+                : itemSummary.includes(' - ')
+                ? itemSummary.split(' - ')[0].trim()
+                : itemSummary;
+              const matchesTitle =
+                (normSummary && (itemSummary === normSummary || itemHead === normSummary || itemSummary.includes(normSummary))) ||
+                (normClient && (itemSummary === normClient || itemHead === normClient || itemSummary.includes(normClient)));
+              if (matchesTitle) {
+                return String(item.id);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    return null;
+  },
+
   async updateEvent(
     accessToken: string,
     googleEventId: string,
@@ -393,22 +496,38 @@ export const calendarApi = {
       },
     };
 
-    const res = await fetch(`${GCAL_BASE_URL}/${encodeURIComponent(googleEventId)}`, {
-      method: 'PATCH',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-    });
+    const patchById = async (targetId: string) =>
+      fetch(`${GCAL_BASE_URL}/${encodeURIComponent(targetId)}`, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+
+    let res = await patchById(googleEventId);
 
     if (!res.ok) {
       if (res.status === 401 || res.status === 403) {
         cachedAccessToken = null;
         throw new Error('TOKEN_EXPIRED');
       }
-      if (res.status === 404 || res.status === 410) {
-        // Event was removed or ID was an iCalUID; recreate it cleanly on Google Calendar
+      if (res.status === 404 || res.status === 410 || res.status === 400) {
+        // Resolve real Google event ID in case googleEventId was an iCalUID from .ics feed
+        const resolvedId = await this.findRemoteEventId(accessToken, googleEventId, event);
+        if (resolvedId && resolvedId !== googleEventId) {
+          res = await patchById(resolvedId);
+          if (res.ok) {
+            const data = await res.json();
+            return {
+              ...event,
+              googleEventId: data.id,
+              isGoogleEvent: true,
+            };
+          }
+        }
+        // Still absent on Google Calendar -> recreate cleanly
         return this.createEvent(accessToken, event);
       }
       const errText = await res.text();
@@ -423,20 +542,56 @@ export const calendarApi = {
     };
   },
 
-  async deleteEvent(accessToken: string, googleEventId: string): Promise<boolean> {
-    const res = await fetch(`${GCAL_BASE_URL}/${encodeURIComponent(googleEventId)}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
+  async deleteEvent(
+    accessToken: string,
+    googleEventId?: string,
+    fallbackEvent?: Partial<CalendarEvent>
+  ): Promise<boolean> {
+    const tryDeleteById = async (targetId: string): Promise<'deleted' | 'not_found'> => {
+      const res = await fetch(`${GCAL_BASE_URL}/${encodeURIComponent(targetId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
 
-    if (!res.ok && res.status !== 404 && res.status !== 410) {
+      if (res.ok || res.status === 204 || res.status === 410) {
+        return 'deleted';
+      }
       if (res.status === 401 || res.status === 403) {
         cachedAccessToken = null;
         throw new Error('TOKEN_EXPIRED');
       }
+      if (res.status === 404 || res.status === 400) {
+        return 'not_found';
+      }
       throw new Error(`Failed to delete Google Calendar event: ${res.status}`);
+    };
+
+    const cleanId = (googleEventId || '').trim();
+    if (cleanId) {
+      const directStatus = await tryDeleteById(cleanId);
+      if (directStatus === 'deleted') {
+        return true;
+      }
+      const stripped = cleanId.replace(/@google\.com$/i, '').trim();
+      if (stripped && stripped !== cleanId) {
+        const strippedStatus = await tryDeleteById(stripped);
+        if (strippedStatus === 'deleted') {
+          return true;
+        }
+      }
     }
 
+    // Direct ID failed (e.g. event came from .ics feed with iCalUID or had no googleEventId yet)
+    // Resolve real Google Calendar event ID via iCalUID or start time + title match and delete it
+    const resolvedId = await this.findRemoteEventId(accessToken, cleanId, fallbackEvent);
+    if (resolvedId) {
+      const resolvedStatus = await tryDeleteById(resolvedId);
+      if (resolvedStatus === 'deleted') {
+        return true;
+      }
+    }
+
+    // Confirmed absent on Google Calendar
     return true;
   },
 };

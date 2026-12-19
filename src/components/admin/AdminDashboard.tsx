@@ -7,12 +7,13 @@ import {
   ChevronRight, Pencil, ChevronLeft, ChevronDown, LayoutGrid, List, ArrowRight,
   Copy, CheckCircle2, XCircle, AlertTriangle, Database, Server, UserPlus, User,
   Tag, BadgePercent, Percent, Sparkles, IdCard, X, Columns3, Lock, Coffee, Briefcase, Bookmark, Pin, StickyNote,
-  ArrowUpDown, ArrowUp, ArrowDown, ExternalLink, Info, Star, Cloud, Send, Bell
+  ArrowUpDown, ArrowUp, ArrowDown, ExternalLink, Info, Star, Cloud, Send, Bell, Gift
 } from 'lucide-react';
 import { Client, ClientNote, Invoice, CalendarEvent, EventType, GoogleReview, ClinicalNoteDraftItem } from '../../types';
 import { api, supabase, isSupabaseConfigured, SUPABASE_SQL_SETUP, capitalizeFirstName, sortInvoicesByDate, normalizeInvoiceDescription } from '../../lib/supabase';
 import SpineLogo from '../SpineLogo';
 import TelegramSettingsPanel from './TelegramSettingsPanel';
+import GiftCardManager from './GiftCardManager';
 import { loadNotificationConfig, saveNotificationConfig, sendNotificationNow } from '../../lib/notificationsService';
 import {
   initAuth as initGoogleAuth,
@@ -188,6 +189,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
   
   // Calendar View Mode: 'month' (Month grid), 'week' (Weekly columns), 'day' (Daily timeline)
   const [calendarViewMode, setCalendarViewMode] = useState<'month' | 'week' | 'day'>('week');
+  const [billingSubTab, setBillingSubTab] = useState<'invoices' | 'giftcards'>('invoices');
   const [currentCalendarDate, setCurrentCalendarDate] = useState(new Date());
   const [currentTime, setCurrentTime] = useState<Date>(new Date());
   const [isSyncing, setIsSyncing] = useState(false);
@@ -418,20 +420,8 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
     eventId: '',
   });
 
-  // Persistent Clinical Note Draft Storage (saved in localStorage across page leaves/refreshes, associated with client + session/date/eventId)
+  // Persistent Clinical Note Draft Storage (saved in localStorage as cache, synchronized authoritatively with Supabase across devices)
   const NOTE_DRAFTS_STORAGE_KEY = 'vincent_osteo_note_drafts_v3';
-
-  interface ClinicalNoteDraftItem {
-    clientId: string;
-    clientName?: string;
-    anamnese: string;
-    treatment: string;
-    category: ClientNote['category'];
-    date: string;
-    motif: string;
-    eventId?: string;
-    updatedAt: number;
-  }
 
   // A clinical note draft is ONLY active if at least one character is written in the clinical notes (anamnese or treatment)
   const hasNoteDraftContent = (d?: { anamnese?: string; treatment?: string } | null): boolean => {
@@ -555,65 +545,225 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
     date: '',
   });
   const newNoteRef = useRef(newNote);
+  const selectedClientRef = useRef<Client | null>(selectedClient);
+  const activeDraftNoticeRef = useRef<boolean>(activeDraftNotice);
+  const lastLocalDraftEditAtRef = useRef<number>(0);
+  const lastDraftSyncAtRef = useRef<number>(0);
 
-  // Keep newNoteRef up-to-date with state changes
+  // Per-session draft write coordination (prevents race conditions where an in-flight save resurrects a deleted draft)
+  const draftSaveTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const draftOpsQueueRef = useRef<Map<string, Promise<void>>>(new Map());
+  const draftSessionRevRef = useRef<Map<string, number>>(new Map());
+  const pendingDeletesRef = useRef<Map<string, number>>(new Map());
+
+  // Keep refs up-to-date with state changes
   useEffect(() => {
     newNoteRef.current = newNote;
   }, [newNote]);
 
-  // Sync remote drafts from Supabase on mount and keep local/remote in sync across devices
   useEffect(() => {
-    let isMounted = true;
-    const syncRemoteDrafts = async () => {
-      if (!isSupabaseConfigured) return;
-      try {
-        const remote = await api.getRemoteDrafts();
-        if (!isMounted || !remote) return;
-        const local = getStoredDrafts();
-        let updated = false;
+    selectedClientRef.current = selectedClient;
+  }, [selectedClient]);
 
-        Object.entries(remote).forEach(([key, remoteDraft]) => {
-          if (!hasNoteDraftContent(remoteDraft)) return;
-          const localDraft = local[key];
-          if (!localDraft || (remoteDraft.updatedAt && remoteDraft.updatedAt > (localDraft.updatedAt || 0))) {
-            local[key] = remoteDraft;
-            updated = true;
+  useEffect(() => {
+    activeDraftNoticeRef.current = activeDraftNotice;
+  }, [activeDraftNotice]);
+
+  const enqueueDraftOp = useCallback((queueKey: string, task: () => Promise<void>) => {
+    const prev = draftOpsQueueRef.current.get(queueKey) || Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(task)
+      .catch((err) => {
+        console.warn('Queued draft sync op failed:', err);
+      });
+    draftOpsQueueRef.current.set(queueKey, next);
+    return next;
+  }, []);
+
+  const isDraftRecentlyDeletedLocally = useCallback(
+    (key: string, d?: { clientId?: string; eventId?: string; date?: string; remoteId?: string }) => {
+      const now = Date.now();
+      const WINDOW_MS = 10000;
+      const clientId = d?.clientId || key.split('::')[0];
+      const cleanDate = (d?.date || '').split('T')[0];
+      const cleanEvt = (d?.eventId || '').trim();
+      const candidates = [
+        key,
+        d?.remoteId ? `rid:${d.remoteId}` : '',
+        clientId && cleanEvt ? `evt:${clientId}::${cleanEvt}` : '',
+        clientId && cleanDate ? `date:${clientId}::${cleanDate}` : '',
+      ].filter(Boolean);
+
+      for (const token of candidates) {
+        const ts = pendingDeletesRef.current.get(token);
+        if (ts && now - ts < WINDOW_MS) {
+          return true;
+        }
+      }
+      return false;
+    },
+    []
+  );
+
+  const markDraftPendingDelete = useCallback(
+    (key: string, clientId: string, eventId?: string, date?: string, remoteId?: string) => {
+      const now = Date.now();
+      const cleanDate = (date || '').split('T')[0];
+      const cleanEvt = (eventId || '').trim();
+      if (key) pendingDeletesRef.current.set(key, now);
+      if (remoteId) pendingDeletesRef.current.set(`rid:${remoteId}`, now);
+      if (clientId && cleanEvt) pendingDeletesRef.current.set(`evt:${clientId}::${cleanEvt}`, now);
+      if (clientId && cleanDate) pendingDeletesRef.current.set(`date:${clientId}::${cleanDate}`, now);
+    },
+    []
+  );
+
+  const clearDraftPendingDelete = useCallback(
+    (key: string, clientId: string, eventId?: string, date?: string, remoteId?: string) => {
+      const cleanDate = (date || '').split('T')[0];
+      const cleanEvt = (eventId || '').trim();
+      if (key) pendingDeletesRef.current.delete(key);
+      if (remoteId) pendingDeletesRef.current.delete(`rid:${remoteId}`);
+      if (clientId && cleanEvt) pendingDeletesRef.current.delete(`evt:${clientId}::${cleanEvt}`);
+      if (clientId && cleanDate) pendingDeletesRef.current.delete(`date:${clientId}::${cleanDate}`);
+    },
+    []
+  );
+
+  // Authoritative sync of drafts from Supabase (never resurrects drafts deleted on another device)
+  const syncRemoteDrafts = useCallback(async (force = false) => {
+    if (!isSupabaseConfigured) return;
+    const now = Date.now();
+    if (!force && now - lastDraftSyncAtRef.current < 800) return;
+    lastDraftSyncAtRef.current = now;
+
+    try {
+      const remote = await api.getRemoteDrafts();
+      // If fetch failed / offline (remote === null), keep local cache untouched
+      if (remote === null) return;
+
+      const local = getStoredDrafts();
+      const nextLocal: Record<string, ClinicalNoteDraftItem> = {};
+      const pendingUploads: Array<{ key: string; draft: ClinicalNoteDraftItem }> = [];
+
+      // 1. Accept all authoritative remote drafts (skip any that this device is actively deleting right now)
+      Object.entries(remote).forEach(([key, remoteDraft]) => {
+        if (!hasNoteDraftContent(remoteDraft)) return;
+        if (isDraftRecentlyDeletedLocally(key, remoteDraft)) return;
+        nextLocal[key] = { ...remoteDraft, pendingSync: false };
+      });
+
+      // 2. Reconcile local drafts:
+      //    - If NOT in remote: ONLY keep & upload if it has `pendingSync === true` (unconfirmed local edit).
+      //      Otherwise it was deleted on another device -> purge it locally instead of resurrecting it!
+      //    - If IN remote: ONLY keep local version if `pendingSync === true` AND strictly newer.
+      Object.entries(local).forEach(([key, localDraft]) => {
+        if (!localDraft || !localDraft.clientId || !hasNoteDraftContent(localDraft)) return;
+        if (isDraftRecentlyDeletedLocally(key, localDraft)) return;
+
+        const remoteDraft = nextLocal[key];
+        if (!remoteDraft) {
+          if (localDraft.pendingSync === true) {
+            nextLocal[key] = localDraft;
+            pendingUploads.push({ key, draft: localDraft });
+          }
+          // Else: deleted on another device -> omit from nextLocal!
+        } else if (
+          localDraft.pendingSync === true &&
+          (localDraft.updatedAt || 0) > (remoteDraft.updatedAt || 0)
+        ) {
+          nextLocal[key] = localDraft;
+          pendingUploads.push({ key, draft: localDraft });
+        }
+      });
+
+      // Retry uploading any truly unconfirmed offline/local-pending drafts
+      pendingUploads.forEach(({ key, draft }) => {
+        const rev = draftSessionRevRef.current.get(key) || 0;
+        enqueueDraftOp(key, async () => {
+          if ((draftSessionRevRef.current.get(key) || 0) !== rev) return;
+          if (isDraftRecentlyDeletedLocally(key, draft)) return;
+          const savedRemoteId = await api.saveRemoteDraft(draft);
+          if (savedRemoteId && (draftSessionRevRef.current.get(key) || 0) === rev) {
+            const latest = getStoredDrafts();
+            if (latest[key] && (latest[key].updatedAt || 0) <= (draft.updatedAt || 0)) {
+              latest[key] = { ...latest[key], remoteId: savedRemoteId, pendingSync: false };
+              localStorage.setItem(NOTE_DRAFTS_STORAGE_KEY, JSON.stringify(latest));
+              setDraftsMap({ ...latest });
+            }
           }
         });
+      });
 
-        // Push any local drafts that are missing or newer than remote to Supabase
-        Object.entries(local).forEach(([key, localDraft]) => {
-          const remoteDraft = remote[key];
-          if (
-            localDraft &&
-            localDraft.clientId &&
-            hasNoteDraftContent(localDraft) &&
-            (!remoteDraft || (localDraft.updatedAt || 0) > (remoteDraft.updatedAt || 0))
-          ) {
-            api.saveRemoteDraft(localDraft);
+      const prevJson = JSON.stringify(local);
+      const nextJson = JSON.stringify(nextLocal);
+      if (prevJson !== nextJson) {
+        localStorage.setItem(NOTE_DRAFTS_STORAGE_KEY, JSON.stringify(nextLocal));
+        setDraftsMap({ ...nextLocal });
+      }
+
+      // 3. Synchronize the currently open clinical note form if a client is selected
+      const currClient = selectedClientRef.current;
+      if (currClient?.id) {
+        const isActivelyTypingLocally = Date.now() - lastLocalDraftEditAtRef.current < 3000;
+        if (!isActivelyTypingLocally) {
+          const activeEventId = newNoteRef.current.eventId || undefined;
+          const activeDate = newNoteRef.current.date || undefined;
+
+          // Look up matching draft in the freshly synced nextLocal map
+          const cleanActiveDate = activeDate ? activeDate.split('T')[0] : undefined;
+          const matchingEntries = Object.entries(nextLocal).filter(([k, d]) => {
+            const matchesClient =
+              d.clientId === currClient.id ||
+              k.startsWith(`${currClient.id}::`) ||
+              k.startsWith(`${currClient.id}_`);
+            return matchesClient && hasNoteDraftContent(d);
+          });
+
+          let matchedEntry: [string, ClinicalNoteDraftItem] | undefined;
+          if (activeEventId) {
+            matchedEntry = matchingEntries.find(
+              ([k, d]) => d.eventId === activeEventId || k.includes(`evt_${activeEventId}`)
+            );
           }
-        });
+          if (!matchedEntry && cleanActiveDate) {
+            matchedEntry = matchingEntries.find(([k, d]) => {
+              const dDate = (d.date || '').split('T')[0];
+              const eventCompatible = !activeEventId || !d.eventId || d.eventId === activeEventId;
+              return (dDate === cleanActiveDate || k.includes(`date_${cleanActiveDate}`)) && eventCompatible;
+            });
+          }
 
-        if (updated) {
-          localStorage.setItem(NOTE_DRAFTS_STORAGE_KEY, JSON.stringify(local));
-          setDraftsMap({ ...local });
+          if (!matchedEntry && activeDraftNoticeRef.current) {
+            // The draft currently displayed in the form was deleted on another device -> clear form
+            const clearedNote = {
+              anamnese: '',
+              treatment: '',
+              category: 'treatment' as ClientNote['category'],
+              date: activeDate || new Date().toISOString().split('T')[0],
+              motif: '',
+              eventId: activeEventId || '',
+            };
+            newNoteRef.current = clearedNote;
+            setNewNote(clearedNote);
+            setActiveDraftNotice(false);
+          } else if (matchedEntry) {
+            const [, matchedDraft] = matchedEntry;
+            const formIsEmpty = !hasNoteDraftContent(newNoteRef.current);
+            const contentChangedRemotely =
+              activeDraftNoticeRef.current &&
+              (matchedDraft.anamnese !== newNoteRef.current.anamnese ||
+                matchedDraft.treatment !== newNoteRef.current.treatment);
 
-          // If current selected client has a draft for the active treatment date/event, restore into form if empty
-          if (selectedClient?.id) {
-            const currentClientDraft =
-              getClientDraft(
-                selectedClient.id,
-                newNoteRef.current.eventId || undefined,
-                newNoteRef.current.date || undefined
-              ) || getClientDraft(selectedClient.id);
-            if (currentClientDraft && !hasNoteDraftContent(newNoteRef.current)) {
+            if (formIsEmpty || contentChangedRemotely) {
               const restored = {
-                anamnese: currentClientDraft.draft.anamnese || '',
-                treatment: currentClientDraft.draft.treatment || '',
-                category: currentClientDraft.draft.category || 'treatment',
-                date: currentClientDraft.draft.date || newNoteRef.current.date || new Date().toISOString().split('T')[0],
-                motif: currentClientDraft.draft.motif || newNoteRef.current.motif || '',
-                eventId: currentClientDraft.draft.eventId || newNoteRef.current.eventId || '',
+                anamnese: matchedDraft.anamnese || '',
+                treatment: matchedDraft.treatment || '',
+                category: matchedDraft.category || 'treatment',
+                date: matchedDraft.date || activeDate || new Date().toISOString().split('T')[0],
+                motif: matchedDraft.motif || '',
+                eventId: matchedDraft.eventId || activeEventId || '',
               };
               newNoteRef.current = restored;
               setNewNote(restored);
@@ -621,22 +771,43 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
             }
           }
         }
-      } catch (e) {
-        console.warn('Failed to sync remote drafts:', e);
+      }
+    } catch (e) {
+      console.warn('Failed to sync remote drafts:', e);
+    }
+  }, [enqueueDraftOp, isDraftRecentlyDeletedLocally]);
+
+  // Sync remote drafts on mount, client switch, tab focus/visibility change, and network reconnect
+  useEffect(() => {
+    syncRemoteDrafts(true);
+  }, [isSupabaseConfigured, selectedClient?.id, syncRemoteDrafts]);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured) return;
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        syncRemoteDrafts();
       }
     };
-
-    syncRemoteDrafts();
-    return () => {
-      isMounted = false;
+    const handleOnline = () => {
+      syncRemoteDrafts(true);
     };
-  }, [isSupabaseConfigured, selectedClient?.id]);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [isSupabaseConfigured, syncRemoteDrafts]);
 
   const saveDraftToStorage = (
     clientId: string,
     eventId: string | undefined,
     date: string | undefined,
-    draft: Partial<typeof newNote> | null
+    draft: Partial<typeof newNote> | null,
+    options?: { immediate?: boolean; remoteId?: string; exactKey?: string }
   ) => {
     if (typeof window === 'undefined' || !clientId) return;
     const effectiveDate = date !== undefined ? date : draft?.date !== undefined ? draft.date : newNoteRef.current.date;
@@ -653,6 +824,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
 
       // Helper to check if a stored key/item belongs to this exact (clientId + eventId/date) session
       const matchesTargetSession = (k: string, d: ClinicalNoteDraftItem) => {
+        if (options?.exactKey && k === options.exactKey) return true;
         const isClient =
           d.clientId === clientId || k.startsWith(`${clientId}::`) || k.startsWith(`${clientId}_`);
         if (!isClient) return false;
@@ -668,27 +840,70 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
 
       if (!hasContent) {
         // Clear ONLY the draft for this specific patient + treatment date/appointment
+        const removedKeys = new Set<string>([primaryKey]);
+        if (options?.exactKey) removedKeys.add(options.exactKey);
+        const remoteIdsToDelete = new Set<string>();
+        if (options?.remoteId) remoteIdsToDelete.add(options.remoteId);
+
         let changed = false;
         Object.keys(current).forEach(k => {
           if (k === primaryKey || matchesTargetSession(k, current[k])) {
+            removedKeys.add(k);
+            if (current[k]?.remoteId) remoteIdsToDelete.add(current[k].remoteId!);
             delete current[k];
             changed = true;
           }
         });
+
+        // Cancel any pending debounced saves and bump session revision so in-flight saves abort
+        removedKeys.forEach((rk) => {
+          const timer = draftSaveTimersRef.current.get(rk);
+          if (timer) {
+            clearTimeout(timer);
+            draftSaveTimersRef.current.delete(rk);
+          }
+          draftSessionRevRef.current.set(rk, (draftSessionRevRef.current.get(rk) || 0) + 1);
+          markDraftPendingDelete(rk, clientId, effectiveEventId || undefined, cleanDate, options?.remoteId);
+        });
+        remoteIdsToDelete.forEach((rid) => {
+          markDraftPendingDelete(primaryKey, clientId, effectiveEventId || undefined, cleanDate, rid);
+        });
+
         if (changed) {
           localStorage.setItem(NOTE_DRAFTS_STORAGE_KEY, JSON.stringify(current));
           setDraftsMap({ ...current });
         }
-        api.deleteRemoteDraft(clientId, effectiveEventId || undefined, cleanDate);
+
+        const primaryRemoteId = Array.from(remoteIdsToDelete)[0] || options?.remoteId;
+        enqueueDraftOp(primaryKey, async () => {
+          await api.deleteRemoteDraft(clientId, effectiveEventId || undefined, cleanDate, primaryRemoteId);
+          for (const extraRid of remoteIdsToDelete) {
+            if (extraRid !== primaryRemoteId) {
+              await api.deleteRemoteDraft(clientId, effectiveEventId || undefined, cleanDate, extraRid);
+            }
+          }
+        });
       } else {
+        lastLocalDraftEditAtRef.current = Date.now();
+        let preservedRemoteId = current[primaryKey]?.remoteId || options?.remoteId;
+
         // Remove any legacy duplicate keys for this exact same (clientId, effectiveEventId, cleanDate)
         Object.keys(current).forEach(k => {
           if (k !== primaryKey && matchesTargetSession(k, current[k])) {
+            if (!preservedRemoteId && current[k]?.remoteId) {
+              preservedRemoteId = current[k].remoteId;
+            }
+            const dupTimer = draftSaveTimersRef.current.get(k);
+            if (dupTimer) {
+              clearTimeout(dupTimer);
+              draftSaveTimersRef.current.delete(k);
+            }
             delete current[k];
           }
         });
 
         const client = clients.find(c => c.id === clientId);
+        const updatedAt = Date.now();
         const draftItem: ClinicalNoteDraftItem = {
           clientId,
           clientName: client?.name || '',
@@ -698,12 +913,51 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
           date: cleanDate,
           motif: draft?.motif || '',
           eventId: effectiveEventId || undefined,
-          updatedAt: Date.now(),
+          updatedAt,
+          remoteId: preservedRemoteId,
+          pendingSync: true,
         };
         current[primaryKey] = draftItem;
         localStorage.setItem(NOTE_DRAFTS_STORAGE_KEY, JSON.stringify(current));
         setDraftsMap({ ...current });
-        api.saveRemoteDraft(draftItem);
+
+        clearDraftPendingDelete(primaryKey, clientId, effectiveEventId || undefined, cleanDate, preservedRemoteId);
+
+        const nextRev = (draftSessionRevRef.current.get(primaryKey) || 0) + 1;
+        draftSessionRevRef.current.set(primaryKey, nextRev);
+
+        const existingTimer = draftSaveTimersRef.current.get(primaryKey);
+        if (existingTimer) {
+          clearTimeout(existingTimer);
+          draftSaveTimersRef.current.delete(primaryKey);
+        }
+
+        const runRemoteSave = () => {
+          draftSaveTimersRef.current.delete(primaryKey);
+          enqueueDraftOp(primaryKey, async () => {
+            if ((draftSessionRevRef.current.get(primaryKey) || 0) !== nextRev) return;
+            const savedRemoteId = await api.saveRemoteDraft(draftItem);
+            if (savedRemoteId && (draftSessionRevRef.current.get(primaryKey) || 0) === nextRev) {
+              const latest = getStoredDrafts();
+              if (latest[primaryKey] && (latest[primaryKey].updatedAt || 0) <= updatedAt) {
+                latest[primaryKey] = {
+                  ...latest[primaryKey],
+                  remoteId: savedRemoteId,
+                  pendingSync: false,
+                };
+                localStorage.setItem(NOTE_DRAFTS_STORAGE_KEY, JSON.stringify(latest));
+                setDraftsMap({ ...latest });
+              }
+            }
+          });
+        };
+
+        if (options?.immediate) {
+          runRemoteSave();
+        } else {
+          const timer = setTimeout(runRemoteSave, 450);
+          draftSaveTimersRef.current.set(primaryKey, timer);
+        }
       }
     } catch (e) {
       console.error('Failed to persist draft:', e);
@@ -719,7 +973,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
 
       // 1. Save current draft under its own previous treatment date if it had content in notes
       if (hasNoteDraftContent(prevNote)) {
-        saveDraftToStorage(selectedClient.id, prevNote.eventId, prevNote.date, prevNote);
+        saveDraftToStorage(selectedClient.id, prevNote.eventId, prevNote.date, prevNote, { immediate: true });
       }
 
       // 2. Check if patient has an appointment on nextDate
@@ -793,23 +1047,25 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
     if (!selectedClient?.id) return;
     const currentEventId = newNoteRef.current.eventId;
     const currentDate = newNoteRef.current.date;
-    saveDraftToStorage(selectedClient.id, currentEventId, currentDate, null);
-    setNewNote({
+    const clearedNote = {
       anamnese: '',
       treatment: '',
-      category: 'treatment',
+      category: 'treatment' as ClientNote['category'],
       date: currentDate || new Date().toISOString().split('T')[0],
       motif: '',
       eventId: currentEventId || '',
-    });
+    };
+    newNoteRef.current = clearedNote;
+    setNewNote(clearedNote);
     setActiveDraftNotice(false);
+    saveDraftToStorage(selectedClient.id, currentEventId, currentDate, null);
   };
 
   // Save draft on window beforeunload or pagehide
   useEffect(() => {
     const handleBeforeUnload = () => {
       if (selectedClient?.id && hasNoteDraftContent(newNoteRef.current)) {
-        saveDraftToStorage(selectedClient.id, newNoteRef.current.eventId, newNoteRef.current.date, newNoteRef.current);
+        saveDraftToStorage(selectedClient.id, newNoteRef.current.eventId, newNoteRef.current.date, newNoteRef.current, { immediate: true });
       }
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
@@ -818,7 +1074,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
       window.removeEventListener('beforeunload', handleBeforeUnload);
       window.removeEventListener('pagehide', handleBeforeUnload);
       if (selectedClient?.id && hasNoteDraftContent(newNoteRef.current)) {
-        saveDraftToStorage(selectedClient.id, newNoteRef.current.eventId, newNoteRef.current.date, newNoteRef.current);
+        saveDraftToStorage(selectedClient.id, newNoteRef.current.eventId, newNoteRef.current.date, newNoteRef.current, { immediate: true });
       }
     };
   }, [selectedClient?.id]);
@@ -831,7 +1087,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
     // 1. Save draft of previous client if it had uncommitted text in notes
     if (prev.clientId && prev.clientId !== currClientId) {
       if (hasNoteDraftContent(newNoteRef.current)) {
-        saveDraftToStorage(prev.clientId, prev.eventId, prev.date, newNoteRef.current);
+        saveDraftToStorage(prev.clientId, prev.eventId, prev.date, newNoteRef.current, { immediate: true });
       }
     }
 
@@ -1046,7 +1302,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
   const [inlineInvoiceDiscountAmount, setInlineInvoiceDiscountAmount] = useState<number>(0);
   const [inlineInvoiceDiscountType, setInlineInvoiceDiscountType] = useState<'none' | 'bono' | 'custom'>('none');
   const [inlineInvoiceDiscountLabel, setInlineInvoiceDiscountLabel] = useState<string>('');
-  const [inlineInvoicePaymentMethod, setInlineInvoicePaymentMethod] = useState<'card' | 'cash' | 'transfer'>('card');
+  const [inlineInvoicePaymentMethod, setInlineInvoicePaymentMethod] = useState<'card' | 'cash' | 'transfer' | 'gift_card'>('card');
   const [inlineInvoiceStatus, setInlineInvoiceStatus] = useState<'paid' | 'pending'>('paid');
   const [inlineInvoicePaymentDate, setInlineInvoicePaymentDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
 
@@ -1058,7 +1314,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
   const [invoiceSortAsc, setInvoiceSortAsc] = useState<boolean>(false); // default: false = date descending (most recent first)
   const [invoiceSearchQuery, setInvoiceSearchQuery] = useState<string>('');
   const [invoiceStatusFilter, setInvoiceStatusFilter] = useState<'all' | 'paid' | 'pending'>('all');
-  const [invoiceMethodFilter, setInvoiceMethodFilter] = useState<'all' | 'card' | 'cash' | 'transfer'>('all');
+  const [invoiceMethodFilter, setInvoiceMethodFilter] = useState<'all' | 'card' | 'cash' | 'transfer' | 'gift_card'>('all');
   const [showBonoRedemptions, setShowBonoRedemptions] = useState<boolean>(false);
 
   // Accounting recap states
@@ -1075,8 +1331,12 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
     endDate?: string;
     invoices: Invoice[];
     total: number;
-    breakdown: { card: number; cash: number; transfer: number };
+    collectedTotal?: number;
+    pendingTotal?: number;
+    breakdown: { card: number; cash: number; transfer: number; gift_card?: number };
+    pendingBreakdown?: { card: number; cash: number; transfer: number; gift_card?: number };
     count: number;
+    collectedCount?: number;
   } | null>(null);
 
   // Custom Confirmation Dialog State (Works reliably across iframes, Google AI Studio, and deployed sites)
@@ -1234,6 +1494,9 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
         if (isGoogleImportingRef.current) return;
         console.log('Realtime update received:', payload);
         loadData();
+        if (payload?.table === 'client_notes') {
+          syncRemoteDrafts(true);
+        }
       })
       .subscribe((status) => {
         console.log('Realtime subscription status:', status);
@@ -1243,7 +1506,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
       console.log('Removing Realtime subscription...');
       supabase.removeChannel(channel);
     };
-  }, []);
+  }, [syncRemoteDrafts]);
 
   // Memoized sorted and filtered invoices for the billing log
   // Default sort is strictly by date descending (newest first)
@@ -1536,10 +1799,8 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
       });
       setClientNotes(prev => [created, ...prev]);
       setAllNotes(prev => [created, ...prev]);
-      if (selectedClient?.id) {
-        saveDraftToStorage(selectedClient.id, newNote.eventId, newNote.date, null);
-      }
-      setActiveDraftNotice(false);
+      const submittedEventId = newNote.eventId;
+      const submittedDate = newNote.date;
       const resetNote = {
         anamnese: '',
         treatment: '',
@@ -1550,6 +1811,10 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
       };
       newNoteRef.current = resetNote;
       setNewNote(resetNote);
+      setActiveDraftNotice(false);
+      if (selectedClient?.id) {
+        saveDraftToStorage(selectedClient.id, submittedEventId, submittedDate, null);
+      }
       
       // Update lastSessionAt locally
       setClients(prev => prev.map(c => c.id === selectedClient.id ? { ...c, lastSessionAt: created.date } : c));
@@ -3156,51 +3421,125 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
     }
   };
 
-  // Delete Calendar event
-  const handleDeleteEvent = (eventId: string) => {
-    const eventToDelete = events.find(ev => ev.id === eventId);
+  // Delete Calendar event (from both Clinic App + Supabase AND Google Calendar)
+  const handleDeleteEvent = (eventId: string, fallbackEvent?: CalendarEvent) => {
+    const eventToDelete = events.find(ev => ev.id === eventId) || fallbackEvent;
     const eventTitle = eventToDelete ? (eventToDelete.clientName || eventToDelete.summary) : '';
-    const hasGoogleLink = Boolean(eventToDelete?.googleEventId && ((!needsGoogleAuth && gcalToken) || gcalUser?.email));
+    const hasGoogleConfigured = Boolean(
+      eventToDelete?.googleEventId ||
+        eventToDelete?.isGoogleEvent ||
+        (!needsGoogleAuth && gcalToken) ||
+        gcalUser?.email ||
+        gcalIcsUrl
+    );
 
     setConfirmDialog({
       isOpen: true,
       title: lang === 'fr' ? 'Supprimer le rendez-vous' : lang === 'es' ? 'Eliminar cita' : 'Delete appointment',
-      message: lang === 'fr' 
-        ? `Êtes-vous certain de vouloir supprimer définitivement "${eventTitle}"${hasGoogleLink ? ' de l’agenda du cabinet ainsi que de votre Google Calendar' : ''} ?`
+      message: lang === 'fr'
+        ? `Êtes-vous certain de vouloir supprimer définitivement "${eventTitle}"${hasGoogleConfigured ? ' de l’agenda du cabinet ainsi que de votre Google Calendar' : ''} ?`
         : lang === 'es'
-        ? `¿Está seguro de que desea eliminar definitivamente "${eventTitle}"${hasGoogleLink ? ' de la agenda de la clínica y de Google Calendar' : ''}?`
-        : `Are you sure you want to permanently delete "${eventTitle}"${hasGoogleLink ? ' from both the clinic schedule and Google Calendar' : ''}?`,
+        ? `¿Está seguro de que desea eliminar definitivamente "${eventTitle}"${hasGoogleConfigured ? ' de la agenda de la clínica y de Google Calendar' : ''}?`
+        : `Are you sure you want to permanently delete "${eventTitle}"${hasGoogleConfigured ? ' from both the clinic schedule and Google Calendar' : ''}?`,
       confirmText: lang === 'fr' ? 'Supprimer définitivement' : lang === 'es' ? 'Eliminar' : 'Delete appointment',
       cancelText: lang === 'fr' ? 'Annuler' : lang === 'es' ? 'Cancelar' : 'Cancel',
       isDangerous: true,
       onConfirm: async () => {
         try {
-          let activeToken = (await getGoogleAccessToken()) || gcalToken;
-          if (!activeToken && eventToDelete?.googleEventId && gcalUser?.email) {
-            try {
-              const authRes = await googleSignIn(gcalUser.email);
-              if (authRes?.accessToken) {
-                activeToken = authRes.accessToken;
-                setGcalToken(authRes.accessToken);
-                setNeedsGoogleAuth(false);
+          let deletedOnGoogle = false;
+
+          if (hasGoogleConfigured && eventToDelete) {
+            let activeToken = (await getGoogleAccessToken()) || gcalToken;
+
+            const tryReauthForDelete = async (): Promise<string | null> => {
+              try {
+                const authRes = await googleSignIn(gcalUser?.email);
+                if (authRes?.accessToken) {
+                  setGcalToken(authRes.accessToken);
+                  setGcalUser({
+                    email: authRes.user.email,
+                    displayName: authRes.user.displayName,
+                    photoURL: authRes.user.photoURL,
+                  });
+                  setNeedsGoogleAuth(false);
+                  return authRes.accessToken;
+                }
+              } catch (authErr) {
+                console.warn('Google Calendar re-auth during delete failed/cancelled:', authErr);
               }
-            } catch {}
-          }
-          if (activeToken && eventToDelete?.googleEventId) {
-            try {
-              await calendarApi.deleteEvent(activeToken, eventToDelete.googleEventId);
-            } catch (gErr: any) {
-              if (gErr?.message === 'TOKEN_EXPIRED') {
-                setNeedsGoogleAuth(true);
-                setGcalToken(null);
+              return null;
+            };
+
+            if (!activeToken || needsGoogleAuth) {
+              activeToken = await tryReauthForDelete();
+            }
+
+            if (activeToken) {
+              try {
+                await calendarApi.deleteEvent(
+                  activeToken,
+                  eventToDelete.googleEventId,
+                  eventToDelete
+                );
+                deletedOnGoogle = true;
+              } catch (gErr: any) {
+                if (gErr?.message === 'TOKEN_EXPIRED') {
+                  setNeedsGoogleAuth(true);
+                  setGcalToken(null);
+                  const freshToken = await tryReauthForDelete();
+                  if (freshToken) {
+                    try {
+                      await calendarApi.deleteEvent(
+                        freshToken,
+                        eventToDelete.googleEventId,
+                        eventToDelete
+                      );
+                      deletedOnGoogle = true;
+                    } catch (retryErr) {
+                      console.warn('Google Calendar delete retry failed:', retryErr);
+                    }
+                  }
+                } else {
+                  console.warn('Google Calendar delete failed:', gErr);
+                }
               }
             }
+
+            // Record cross-device tombstone so the deleted event NEVER reappears on sync
+            // (even from cached .ics feeds) and retries Google deletion on next OAuth sync if pending
+            await api.recordDeletedCalendarEvent(eventToDelete, !deletedOnGoogle);
           }
+
           await api.deleteLocalEvent(eventId);
           setEvents(prev => prev.filter(ev => ev.id !== eventId));
           if (isEditEventOpen) {
             setIsEditEventOpen(false);
             setEditingEvent(null);
+          }
+          setSelectedAppointmentForDetails(null);
+
+          if (hasGoogleConfigured) {
+            if (deletedOnGoogle) {
+              setGcalStatusMsg({
+                type: 'success',
+                text:
+                  lang === 'fr'
+                    ? `"${eventTitle}" supprimé de l'agenda et de Google Calendar.`
+                    : lang === 'es'
+                    ? `"${eventTitle}" eliminado de la agenda y de Google Calendar.`
+                    : `"${eventTitle}" deleted from both schedule and Google Calendar.`,
+              });
+            } else {
+              setGcalStatusMsg({
+                type: 'info',
+                text:
+                  lang === 'fr'
+                    ? `"${eventTitle}" supprimé de l'app (il ne reviendra plus). Reconnectez Google Calendar pour finaliser sa suppression sur Google.`
+                    : lang === 'es'
+                    ? `"${eventTitle}" eliminado de la app. Reconecte Google Calendar para eliminarlo también en Google.`
+                    : `"${eventTitle}" deleted locally. Reconnect Google Calendar to also remove it from Google.`,
+              });
+            }
           }
         } catch (err: any) {
           console.error('Failed to delete event:', err);
@@ -3255,10 +3594,11 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
           cancelledGoogleIds = icsRes.cancelledGoogleIds;
         }
 
-        // Read fresh events and clients directly from Supabase/local storage to avoid stale closure state
-        const [freshLocalEvents, freshClients] = await Promise.all([
+        // Read fresh events, clients, and deleted tombstones directly from Supabase/local storage
+        const [freshLocalEvents, freshClients, deletedTombstones] = await Promise.all([
           api.getLocalEvents(),
           api.getClients(),
+          api.getDeletedCalendarTombstones(),
         ]);
 
         const clientList = freshClients.length > 0 ? freshClients : clients;
@@ -3270,6 +3610,39 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
         let exportedToGcalCount = 0;
         let lastImportedDateStr: string | undefined;
         let lastImportedLabel: string | undefined;
+
+        const stripGcalDomain = (id?: string) => (id || '').replace(/@google\.com$/i, '').trim().toLowerCase();
+        const findDeletedTombstoneForGoogleEvent = (
+          gEv: CalendarEvent & { iCalUID?: string },
+          allowTimeTitleFallback: boolean
+        ) => {
+          const gId = stripGcalDomain(gEv.googleEventId);
+          const gIcal = stripGcalDomain(gEv.iCalUID);
+          const gStartMs = new Date(gEv.start).getTime();
+          const gSummary = (gEv.summary || '').trim().toLowerCase();
+          const gClient = (gEv.clientName || '').trim().toLowerCase();
+
+          return deletedTombstones.find(t => {
+            const tGid = stripGcalDomain(t.googleEventId);
+            if (tGid && (tGid === gId || tGid === gIcal)) return true;
+            if (t.eventId && t.eventId === gEv.id) return true;
+            if (allowTimeTitleFallback && t.start && !isNaN(gStartMs)) {
+              const tStartMs = new Date(t.start).getTime();
+              const isRecentOrUnlinked = !tGid || Date.now() - Number(t.deletedAt || 0) < 48 * 60 * 60 * 1000;
+              if (isRecentOrUnlinked && !isNaN(tStartMs) && Math.abs(tStartMs - gStartMs) <= 120_000) {
+                const tSummary = (t.summary || '').trim().toLowerCase();
+                const tClient = (t.clientName || '').trim().toLowerCase();
+                if (
+                  (tSummary && (tSummary === gSummary || tSummary === gClient || gSummary.includes(tSummary))) ||
+                  (tClient && (tClient === gClient || tClient === gSummary || gSummary.includes(tClient)))
+                ) {
+                  return true;
+                }
+              }
+            }
+            return false;
+          });
+        };
 
         const cancelledSet = new Set<string>(cancelledGoogleIds);
 
@@ -3297,6 +3670,33 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                   loc.summary?.trim().toLowerCase() === gEv.clientName?.trim().toLowerCase() ||
                   loc.clientName?.trim().toLowerCase() === gEv.clientName?.trim().toLowerCase()))
           );
+
+          // Prevent deleted appointments from ever being re-imported from Google Calendar / cached .ics feed,
+          // and auto-delete them on Google Calendar as soon as an OAuth write token is active!
+          const matchedTombstone = findDeletedTombstoneForGoogleEvent(gEv, existingIdx === -1);
+          if (matchedTombstone) {
+            if (fetchedFromOAuth && activeToken && matchedTombstone.pendingRemoteDelete) {
+              try {
+                await calendarApi.deleteEvent(
+                  activeToken,
+                  gEv.googleEventId || matchedTombstone.googleEventId,
+                  gEv
+                );
+                await api.markDeletedCalendarEventSynced({
+                  eventId: matchedTombstone.eventId,
+                  googleEventId: gEv.googleEventId || matchedTombstone.googleEventId,
+                  start: matchedTombstone.start,
+                });
+                deletedFromGcalCount += 1;
+              } catch (pendingDelErr: any) {
+                if (pendingDelErr?.message === 'TOKEN_EXPIRED') {
+                  setNeedsGoogleAuth(true);
+                  setGcalToken(null);
+                }
+              }
+            }
+            continue;
+          }
 
           const matchingClient = clientList.find(
             c =>
@@ -4641,11 +5041,31 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                         <button
                           type="button"
                           onClick={() => {
-                            const current = getStoredDrafts();
-                            delete current[d.key];
-                            localStorage.setItem(NOTE_DRAFTS_STORAGE_KEY, JSON.stringify(current));
-                            setDraftsMap({ ...current });
-                            api.deleteRemoteDraft(d.clientId, d.eventId, d.date);
+                            const draftDateClean = (d.date || '').split('T')[0];
+                            const openDateClean = (newNoteRef.current.date || '').split('T')[0];
+                            const isCurrentlyOpen =
+                              selectedClient?.id === d.clientId &&
+                              ((d.eventId && newNoteRef.current.eventId === d.eventId) ||
+                                (draftDateClean && openDateClean === draftDateClean));
+
+                            if (isCurrentlyOpen) {
+                              const clearedNote = {
+                                anamnese: '',
+                                treatment: '',
+                                category: 'treatment' as ClientNote['category'],
+                                date: newNoteRef.current.date || new Date().toISOString().split('T')[0],
+                                motif: '',
+                                eventId: newNoteRef.current.eventId || '',
+                              };
+                              newNoteRef.current = clearedNote;
+                              setNewNote(clearedNote);
+                              setActiveDraftNotice(false);
+                            }
+
+                            saveDraftToStorage(d.clientId, d.eventId, d.date, null, {
+                              remoteId: d.remoteId,
+                              exactKey: d.key,
+                            });
                           }}
                           className="p-1 text-amber-700/60 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer shrink-0"
                           title={lang === 'fr' ? "Supprimer ce brouillon" : "Discard draft"}
@@ -5336,6 +5756,8 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                                 ? (lang === 'fr' ? 'CB' : lang === 'es' ? 'Tarjeta' : 'Card')
                                                 : paidInvoice.paymentMethod === 'cash'
                                                 ? (lang === 'fr' ? 'Espèces' : lang === 'es' ? 'Efectivo' : 'Cash')
+                                                : paidInvoice.paymentMethod === 'gift_card'
+                                                ? 'Tarjeta de regalo'
                                                 : (lang === 'fr' ? 'Virement' : lang === 'es' ? 'Transf.' : 'Transfer');
                                               return (
                                                 <button
@@ -6067,7 +6489,8 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                           associatedInvoice.isBonoRedemption || associatedInvoice.amount === 0 || associatedInvoice.paymentMethod === 'not_applicable'
                                             ? (translations[lang]?.admin?.billing?.notApplicable || (lang === 'fr' ? 'Non applicable' : lang === 'es' ? 'No aplicable' : 'Not applicable'))
                                             : associatedInvoice.paymentMethod === 'card' ? (lang === 'fr' ? 'Carte' : lang === 'es' ? 'Tarjeta' : 'Card') :
-                                              associatedInvoice.paymentMethod === 'cash' ? (lang === 'fr' ? 'Espèces' : lang === 'es' ? 'Efectivo' : 'Cash') : (lang === 'fr' ? 'Virement' : lang === 'es' ? 'Transferencia' : 'Transfer')
+                                              associatedInvoice.paymentMethod === 'cash' ? (lang === 'fr' ? 'Espèces' : lang === 'es' ? 'Efectivo' : 'Cash') :
+                                              associatedInvoice.paymentMethod === 'gift_card' ? 'Tarjeta de regalo' : (lang === 'fr' ? 'Virement' : lang === 'es' ? 'Transferencia' : 'Transfer')
                                         }
                                         {associatedInvoice.status === 'paid' && associatedInvoice.paymentDate && (
                                           <span className="text-emerald-700 font-semibold">
@@ -6368,6 +6791,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                             <option value="card">{translations[lang].admin.billing.paymentCard}</option>
                                             <option value="cash">{translations[lang].admin.billing.paymentCash}</option>
                                             <option value="transfer">{translations[lang].admin.billing.paymentTransfer}</option>
+                                            <option value="gift_card">Tarjeta de regalo</option>
                                           </select>
                                         </div>
                                         <div>
@@ -7702,27 +8126,79 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
 
         {/* TAB 4: BILLING & FINANCIALS */}
         {activeTab === 'billing' && (
-          <div className="space-y-8 flex-1">
-            {/* Header Block */}
-            <div className="bg-white p-6 rounded-3xl border border-black/5 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-4">
-              <div>
+          <div className="space-y-6 flex-1">
+            {/* Header Block with Factures / Tarjeta Regalo sub-switch */}
+            <div className="bg-white p-5 sm:p-6 rounded-3xl border border-black/5 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center gap-4">
                 <h3 className="text-xl font-bold font-serif text-primary">
                   {lang === 'fr' ? 'Facturation' : lang === 'es' ? 'Facturación' : 'Billing'}
                 </h3>
-                <p className="text-xs text-gray-500">
-                </p>
+
+                <div className="inline-flex bg-[#f4f4ec] p-1 rounded-xl border border-black/5">
+                  <button
+                    type="button"
+                    onClick={() => setBillingSubTab('invoices')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                      billingSubTab === 'invoices'
+                        ? 'bg-primary text-white shadow-xs'
+                        : 'text-gray-600 hover:text-gray-900'
+                    }`}
+                  >
+                    <FileText size={13} />
+                    <span>{lang === 'fr' ? 'Factures' : lang === 'es' ? 'Facturas' : 'Invoices'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBillingSubTab('giftcards')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                      billingSubTab === 'giftcards'
+                        ? 'bg-primary text-white shadow-xs'
+                        : 'text-gray-600 hover:text-gray-900'
+                    }`}
+                  >
+                    <Gift size={13} />
+                    <span>Tarjeta Regalo</span>
+                  </button>
+                </div>
               </div>
 
-              <button
-                onClick={() => setIsAddInvoiceOpen(true)}
-                className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2.5 bg-primary text-white rounded-2xl text-xs font-bold uppercase tracking-wider hover:bg-primary/95 transition-all shadow-md shadow-primary/10 whitespace-nowrap cursor-pointer"
-              >
-                <Plus size={16} className="shrink-0" />
-                <span className="whitespace-nowrap">{lang === 'fr' ? "Émettre une Facture" : lang === 'es' ? "Emitir una Factura" : "Issue an Invoice"}</span>
-              </button>
+              {billingSubTab === 'invoices' && (
+                <button
+                  onClick={() => setIsAddInvoiceOpen(true)}
+                  className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2.5 bg-primary text-white rounded-2xl text-xs font-bold uppercase tracking-wider hover:bg-primary/95 transition-all shadow-md shadow-primary/10 whitespace-nowrap cursor-pointer"
+                >
+                  <Plus size={16} className="shrink-0" />
+                  <span className="whitespace-nowrap">{lang === 'fr' ? "Émettre une Facture" : lang === 'es' ? "Emitir una Factura" : "Issue an Invoice"}</span>
+                </button>
+              )}
             </div>
 
-            {/* billing performance & list block */}
+            {billingSubTab === 'giftcards' ? (
+              <GiftCardManager
+                clients={clients}
+                invoices={invoices}
+                onInvoiceCreated={(createdInv) => {
+                  setInvoices(prev => {
+                    const filtered = prev.filter(i => i.id !== createdInv.id);
+                    return sortInvoicesByDate([createdInv, ...filtered], false);
+                  });
+                }}
+                onInvoiceUpdated={(updatedInv) => {
+                  setInvoices(prev => {
+                    const exists = prev.some(i => i.id === updatedInv.id);
+                    const next = exists
+                      ? prev.map(i => (i.id === updatedInv.id ? updatedInv : i))
+                      : [updatedInv, ...prev];
+                    return sortInvoicesByDate(next, false);
+                  });
+                }}
+                onInvoiceDeleted={(deletedId) => {
+                  setInvoices(prev => prev.filter(i => i.id !== deletedId));
+                }}
+                onPrintInvoice={(inv) => setSelectedInvoiceForPrint(inv)}
+              />
+            ) : (
+            /* billing performance & list block */
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
               
               {/* Financial stats card Column */}
@@ -7752,7 +8228,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                       </div>
                     </div>
                     
-                    <div className="pt-4 border-t border-black/5 flex justify-between text-xs">
+                    <div className="pt-4 border-t border-black/5 flex flex-wrap justify-between gap-3 text-xs">
                       <div>
                         <p className="text-[10px] text-gray-400 uppercase">
                           {lang === 'fr' ? 'Carte' : lang === 'es' ? 'Tarjeta' : 'Card'}
@@ -7771,6 +8247,12 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                         </p>
                         <p className="font-bold text-gray-700 mt-1">{invoices.filter(i => i.paymentMethod === 'transfer').reduce((sum, item) => sum + item.amount, 0)} €</p>
                       </div>
+                      {invoices.some(i => i.paymentMethod === 'gift_card') && (
+                        <div>
+                          <p className="text-[10px] text-gray-400 uppercase">Tarjeta regalo</p>
+                          <p className="font-bold text-primary mt-1">{invoices.filter(i => i.paymentMethod === 'gift_card').reduce((sum, item) => sum + item.amount, 0)} €</p>
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -7938,10 +8420,12 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                     const cardTotal = paidInvoices.filter(i => i.paymentMethod === 'card').reduce((sum, item) => sum + item.amount, 0);
                     const cashTotal = paidInvoices.filter(i => i.paymentMethod === 'cash').reduce((sum, item) => sum + item.amount, 0);
                     const transferTotal = paidInvoices.filter(i => i.paymentMethod === 'transfer').reduce((sum, item) => sum + item.amount, 0);
+                    const giftCardTotal = paidInvoices.filter(i => i.paymentMethod === 'gift_card').reduce((sum, item) => sum + item.amount, 0);
 
                     const cardPending = pendingInvoices.filter(i => i.paymentMethod === 'card').reduce((sum, item) => sum + item.amount, 0);
                     const cashPending = pendingInvoices.filter(i => i.paymentMethod === 'cash').reduce((sum, item) => sum + item.amount, 0);
                     const transferPending = pendingInvoices.filter(i => i.paymentMethod === 'transfer').reduce((sum, item) => sum + item.amount, 0);
+                    const giftCardPending = pendingInvoices.filter(i => i.paymentMethod === 'gift_card').reduce((sum, item) => sum + item.amount, 0);
 
                     return (
                       <div className="space-y-4 pt-3 border-t border-black/5">
@@ -7991,6 +8475,12 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                             <span>{translations[lang].admin.billing.paymentTransfer} :</span>
                             <span className="font-bold text-gray-800">{transferTotal} €</span>
                           </div>
+                          {giftCardTotal > 0 && (
+                            <div className="flex justify-between text-gray-600">
+                              <span>Tarjeta de regalo :</span>
+                              <span className="font-bold text-primary">{giftCardTotal} €</span>
+                            </div>
+                          )}
 
                           {pendingTotal > 0 && (
                             <div className="pt-2 border-t border-black/5 text-[10px] text-amber-700 space-y-1">
@@ -8015,6 +8505,12 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                   <span className="font-medium">{transferPending} €</span>
                                 </div>
                               )}
+                              {giftCardPending > 0 && (
+                                <div className="flex justify-between">
+                                  <span>Tarjeta de regalo :</span>
+                                  <span className="font-medium">{giftCardPending} €</span>
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
@@ -8032,8 +8528,8 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                               total: totalAmt,
                               collectedTotal: paidTotal,
                               pendingTotal: pendingTotal,
-                              breakdown: { card: cardTotal, cash: cashTotal, transfer: transferTotal },
-                              pendingBreakdown: { card: cardPending, cash: cashPending, transfer: transferPending },
+                              breakdown: { card: cardTotal, cash: cashTotal, transfer: transferTotal, gift_card: giftCardTotal },
+                              pendingBreakdown: { card: cardPending, cash: cashPending, transfer: transferPending, gift_card: giftCardPending },
                               count,
                               collectedCount: paidInvoices.length
                             });
@@ -8363,10 +8859,12 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                           ) : (
                             <span className={`text-[9px] font-bold uppercase tracking-widest px-2 py-0.5 rounded-full ${
                               inv.paymentMethod === 'card' ? 'bg-indigo-50 text-indigo-700' :
-                              inv.paymentMethod === 'cash' ? 'bg-amber-50 text-amber-700' : 'bg-emerald-50 text-emerald-700'
+                              inv.paymentMethod === 'cash' ? 'bg-amber-50 text-amber-700' :
+                              inv.paymentMethod === 'gift_card' ? 'bg-primary/10 text-primary' : 'bg-emerald-50 text-emerald-700'
                             }`}>
                               {inv.paymentMethod === 'card' ? (lang === 'fr' ? 'Carte' : lang === 'es' ? 'Tarjeta' : 'Card') :
-                               inv.paymentMethod === 'cash' ? (lang === 'fr' ? 'Espèces' : lang === 'es' ? 'Efectivo' : 'Cash') : (lang === 'fr' ? 'Virement' : lang === 'es' ? 'Transferencia' : 'Transfer')}
+                               inv.paymentMethod === 'cash' ? (lang === 'fr' ? 'Espèces' : lang === 'es' ? 'Efectivo' : 'Cash') :
+                               inv.paymentMethod === 'gift_card' ? 'Tarjeta de regalo' : (lang === 'fr' ? 'Virement' : lang === 'es' ? 'Transferencia' : 'Transfer')}
                             </span>
                           )}
                         </td>
@@ -8495,6 +8993,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
               </div>
 
             </div>
+            )}
           </div>
         )}
 
@@ -9605,34 +10104,12 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
 
                 {/* Actions Footer */}
                 <div className="pt-4 border-t border-slate-100 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
-                  {/* Delete button (with confirmation) */}
+                  {/* Delete button (delegates to handleDeleteEvent so Google Calendar is also deleted) */}
                   <button
                     type="button"
                     onClick={() => {
-                      const eventToDeleteId = ev.id;
-                      const eventTitle = isOther
-                        ? (cleanRemark || ev.summary || (lang === 'fr' ? 'Créneau bloqué' : 'Horario bloqueado'))
-                        : getEventDisplayName(ev);
-
                       setSelectedAppointmentForDetails(null);
-                      setConfirmDialog({
-                        isOpen: true,
-                        title: lang === 'fr' ? 'Supprimer le rendez-vous' : lang === 'es' ? 'Eliminar cita' : 'Delete appointment',
-                        message: lang === 'fr'
-                          ? `Êtes-vous certain de vouloir supprimer définitivement le rendez-vous "${eventTitle}" ? Cette action est irréversible.`
-                          : `¿Está seguro de que desea eliminar definitivamente la cita "${eventTitle}"?`,
-                        confirmText: lang === 'fr' ? 'Supprimer définitivement' : 'Eliminar',
-                        cancelText: lang === 'fr' ? 'Annuler' : 'Cancelar',
-                        isDangerous: true,
-                        onConfirm: async () => {
-                          try {
-                            await api.deleteLocalEvent(eventToDeleteId);
-                            setEvents(prev => prev.filter(e => e.id !== eventToDeleteId));
-                          } catch (err: any) {
-                            console.error('Failed to delete appointment:', err);
-                          }
-                        },
-                      });
+                      handleDeleteEvent(ev.id, ev);
                     }}
                     className="w-full sm:w-auto px-3.5 py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
                     title={lang === 'fr' ? "Supprimer ce rendez-vous" : "Delete appointment"}
@@ -10448,6 +10925,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                       <option value="card">{lang === 'fr' ? 'Carte Bancaire' : lang === 'es' ? 'Tarjeta bancaria' : 'Credit/Debit Card'}</option>
                       <option value="cash">{lang === 'fr' ? 'Espèces' : lang === 'es' ? 'Efectivo' : 'Cash'}</option>
                       <option value="transfer">{lang === 'fr' ? 'Virement Bancaire' : lang === 'es' ? 'Transferencia bancaria' : 'Bank Transfer'}</option>
+                      <option value="gift_card">Tarjeta de regalo</option>
                     </select>
                   </div>
 
@@ -10833,21 +11311,43 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
               </h3>
               
               <form onSubmit={handleUpdateInvoice} className="space-y-4">
-                <div>
+                <div className="space-y-2">
                   <label className="text-[10px] uppercase tracking-wider font-bold text-gray-400 block mb-1">
-                    {lang === 'fr' ? 'Patient destinataire' : lang === 'es' ? 'Paciente destinatario' : 'Recipient Patient'}
+                    {lang === 'fr' ? 'Patient / Acheteur' : lang === 'es' ? 'Paciente / Comprador' : 'Patient / Buyer'}
                   </label>
-                  <select
-                    required
-                    value={editingInvoice.clientId || ''}
-                    onChange={(e) => setEditingInvoice(prev => prev ? ({ ...prev, clientId: e.target.value }) : null)}
-                    className="w-full p-2.5 bg-secondary rounded-xl border border-black/5 text-xs focus:outline-none focus:ring-1 focus:ring-primary focus:bg-white transition-all"
-                  >
-                    <option value="">-- {lang === 'fr' ? 'Sélectionnez un patient' : lang === 'es' ? 'Seleccione un paciente' : 'Select a patient'} --</option>
-                    {clients.map((c, cIdx) => (
-                      <option key={c.id ? `${c.id}-${cIdx}` : `edit-inv-client-${cIdx}`} value={c.id}>{c.name}</option>
-                    ))}
-                  </select>
+                  {editingInvoice.clientId && clients.some(c => c.id === editingInvoice.clientId) ? (
+                    <select
+                      value={editingInvoice.clientId || ''}
+                      onChange={(e) => {
+                        const selectedId = e.target.value;
+                        const found = clients.find(c => c.id === selectedId);
+                        setEditingInvoice(prev =>
+                          prev
+                            ? {
+                                ...prev,
+                                clientId: selectedId,
+                                clientName: found ? found.name : prev.clientName,
+                              }
+                            : null
+                        );
+                      }}
+                      className="w-full p-2.5 bg-secondary rounded-xl border border-black/5 text-xs focus:outline-none focus:ring-1 focus:ring-primary focus:bg-white transition-all"
+                    >
+                      <option value="">-- {lang === 'fr' ? 'Nom libre (hors patients)' : lang === 'es' ? 'Nombre libre (sin ficha)' : 'Custom name (non-patient)'} --</option>
+                      {clients.map((c, cIdx) => (
+                        <option key={c.id ? `${c.id}-${cIdx}` : `edit-inv-client-${cIdx}`} value={c.id}>{c.name}</option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      required
+                      value={editingInvoice.clientName || ''}
+                      onChange={(e) => setEditingInvoice(prev => prev ? ({ ...prev, clientName: e.target.value, clientId: '' }) : null)}
+                      placeholder={lang === 'fr' ? "Nom sur la facture" : lang === 'es' ? "Nombre en la factura" : "Name on invoice"}
+                      className="w-full p-2.5 bg-secondary rounded-xl border border-black/5 text-xs focus:outline-none focus:ring-1 focus:ring-primary focus:bg-white transition-all"
+                    />
+                  )}
                 </div>
 
                 <div className="grid grid-cols-2 gap-3">
@@ -10994,6 +11494,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                       <option value="card">{lang === 'fr' ? 'Carte Bancaire' : lang === 'es' ? 'Tarjeta bancaria' : 'Credit/Debit Card'}</option>
                       <option value="cash">{lang === 'fr' ? 'Espèces' : lang === 'es' ? 'Efectivo' : 'Cash'}</option>
                       <option value="transfer">{lang === 'fr' ? 'Virement Bancaire' : lang === 'es' ? 'Transferencia bancaria' : 'Bank Transfer'}</option>
+                      <option value="gift_card">Tarjeta de regalo</option>
                     </select>
                   </div>
 
@@ -11475,7 +11976,9 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                 ? 'tarjeta de crédito' 
                                 : selectedInvoiceForPrint.paymentMethod === 'cash' 
                                   ? 'efectivo' 
-                                  : 'transferencia bancaria'
+                                  : selectedInvoiceForPrint.paymentMethod === 'gift_card'
+                                    ? 'tarjeta de regalo'
+                                    : 'transferencia bancaria'
                             }.`
                       }
                     </p>
@@ -11631,7 +12134,8 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                 {isZeroBono || inv.paymentMethod === 'not_applicable'
                                   ? (lang === 'fr' ? 'Non applicable' : lang === 'es' ? 'No aplicable' : 'N/A')
                                   : inv.paymentMethod === 'card' ? (lang === 'fr' ? 'Carte' : lang === 'es' ? 'Tarjeta' : 'Card') :
-                                    inv.paymentMethod === 'cash' ? (lang === 'fr' ? 'Espèces' : lang === 'es' ? 'Efectivo' : 'Cash') : (lang === 'fr' ? 'Virement' : lang === 'es' ? 'Transferencia' : 'Transfer')}
+                                    inv.paymentMethod === 'cash' ? (lang === 'fr' ? 'Espèces' : lang === 'es' ? 'Efectivo' : 'Cash') :
+                                    inv.paymentMethod === 'gift_card' ? 'Tarjeta de regalo' : (lang === 'fr' ? 'Virement' : lang === 'es' ? 'Transferencia' : 'Transfer')}
                               </span>
                             </td>
                             <td className="py-2 text-center font-bold">
