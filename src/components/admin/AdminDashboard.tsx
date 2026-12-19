@@ -1508,6 +1508,38 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
     };
   }, [syncRemoteDrafts]);
 
+  // Helper to dynamically format and translate Bono titles, descriptions and labels according to selected language
+  function formatLocalizedBonoText(text?: string, targetLang: Language = lang): string {
+    if (!text) return '';
+    const lower = text.toLowerCase();
+    const t = translations[targetLang]?.admin?.billing;
+
+    // Exact matches or variations for Bono packages
+    if (lower.includes('bono 3') || lower.includes('3 séances') || lower.includes('3 sesiones') || lower.includes('3 sessions')) {
+      if (lower.includes('160') || lower.includes('forfait') || lower.includes('paquete') || lower.includes('package') || lower.includes('ostéopathie') || lower.includes('osteopatía') || lower.includes('osteopathy')) {
+        return t?.bono3Description || text;
+      }
+      return t?.bono3Label || text;
+    }
+    if (lower.includes('bono 5') || lower.includes('5 séances') || lower.includes('5 sesiones') || lower.includes('5 sessions')) {
+      if (lower.includes('250') || lower.includes('forfait') || lower.includes('paquete') || lower.includes('package') || lower.includes('ostéopathie') || lower.includes('osteopatía') || lower.includes('osteopathy')) {
+        return t?.bono5Description || text;
+      }
+      return t?.bono5Label || text;
+    }
+
+    // Bono redemptions / deductions
+    if (lower.includes('décompté') || lower.includes('decompté') || lower.includes('descontado') || lower.includes('deducted') || lower.includes('redemption')) {
+      if (lower.includes('séance') || lower.includes('sesión') || lower.includes('session')) {
+        const base = t?.sessionDeductedFromBono || 'Séance décomptée du Bono ({bonoType})';
+        return base.replace('{bonoType}', 'Bono');
+      }
+      return t?.bonoRedemptionLabel || text;
+    }
+
+    return text;
+  }
+
   // Memoized sorted and filtered invoices for the billing log
   // Default sort is strictly by date descending (newest first)
   const displayedInvoices = useMemo(() => {
@@ -1674,7 +1706,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
       const numB = parseInt(String(b.invoiceNumber || '').match(/\d+$/)?.[0] || '0', 10);
       return numB - numA;
     });
-  }, [invoices, allNotes, clients, invoiceSortField, invoiceSortAsc, invoiceSearchQuery, invoiceStatusFilter, invoiceMethodFilter, showBonoRedemptions]);
+  }, [invoices, allNotes, clients, invoiceSortField, invoiceSortAsc, invoiceSearchQuery, invoiceStatusFilter, invoiceMethodFilter, showBonoRedemptions, lang]);
 
   // Create new Client
   const handleAddClient = async (e: React.FormEvent) => {
@@ -2764,38 +2796,6 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
       if (found) return found;
     }
     return null;
-  };
-
-  // Helper to dynamically format and translate Bono titles, descriptions and labels according to selected language
-  const formatLocalizedBonoText = (text?: string, targetLang: Language = lang): string => {
-    if (!text) return '';
-    const lower = text.toLowerCase();
-    const t = translations[targetLang]?.admin?.billing;
-    
-    // Exact matches or variations for Bono packages
-    if (lower.includes('bono 3') || lower.includes('3 séances') || lower.includes('3 sesiones') || lower.includes('3 sessions')) {
-      if (lower.includes('160') || lower.includes('forfait') || lower.includes('paquete') || lower.includes('package') || lower.includes('ostéopathie') || lower.includes('osteopatía') || lower.includes('osteopathy')) {
-        return t?.bono3Description || text;
-      }
-      return t?.bono3Label || text;
-    }
-    if (lower.includes('bono 5') || lower.includes('5 séances') || lower.includes('5 sesiones') || lower.includes('5 sessions')) {
-      if (lower.includes('250') || lower.includes('forfait') || lower.includes('paquete') || lower.includes('package') || lower.includes('ostéopathie') || lower.includes('osteopatía') || lower.includes('osteopathy')) {
-        return t?.bono5Description || text;
-      }
-      return t?.bono5Label || text;
-    }
-    
-    // Bono redemptions / deductions
-    if (lower.includes('décompté') || lower.includes('decompté') || lower.includes('descontado') || lower.includes('deducted') || lower.includes('redemption')) {
-      if (lower.includes('séance') || lower.includes('sesión') || lower.includes('session')) {
-        const base = t?.sessionDeductedFromBono || 'Séance décomptée du Bono ({bonoType})';
-        return base.replace('{bonoType}', 'Bono');
-      }
-      return t?.bonoRedemptionLabel || text;
-    }
-    
-    return text;
   };
 
   const hasAppointmentNote = (ev: { id?: string; clientId?: string; start?: string }) => {
@@ -5633,7 +5633,12 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                 });
 
                                 const bonoInvoice = associatedInvoices.find(inv => 
-                                  inv.amount === 0 || inv.isBonoRedemption || (inv.discountType === 'bono' && inv.amount === 0) || (formatLocalizedBonoText(inv.description, lang) && formatLocalizedBonoText(inv.description, lang).toLowerCase().includes('décomptée'))
+                                  inv.isBonoRedemption ||
+                                  (inv.amount === 0 && (
+                                    inv.discountType === 'bono' ||
+                                    inv.paymentMethod === 'not_applicable' ||
+                                    (formatLocalizedBonoText(inv.description, lang) && formatLocalizedBonoText(inv.description, lang).toLowerCase().includes('décomptée'))
+                                  ))
                                 );
 
                                 const bonoPurchaseInvoice = associatedInvoices.find(inv => 
@@ -5659,7 +5664,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                   Boolean(bonoPurchaseInvoice)
                                 );
 
-                                const standardPaidInvoice = associatedInvoices.find(inv => inv.status === 'paid' && inv.amount > 0 && !inv.isBonoRedemption && inv.discountType !== 'bono');
+                                const standardPaidInvoice = associatedInvoices.find(inv => inv.status === 'paid' && !inv.isBonoRedemption && inv.discountType !== 'bono' && inv.paymentMethod !== 'not_applicable');
 
                                 const paidInvoice = isBonoRedeemed ? undefined : standardPaidInvoice;
                                 const pendingInvoice = isBonoRedeemed ? undefined : associatedInvoices.find(inv => inv.status === 'pending');
@@ -11969,17 +11974,19 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                     <p className="text-[10px] text-gray-400 leading-relaxed max-w-sm">
                       {selectedInvoiceForPrint.status === 'pending'
                         ? "Factura pendiente de pago (no saldada)."
-                        : selectedInvoiceForPrint.isBonoRedemption || selectedInvoiceForPrint.amount === 0 || selectedInvoiceForPrint.paymentMethod === 'not_applicable'
+                        : selectedInvoiceForPrint.isBonoRedemption || selectedInvoiceForPrint.paymentMethod === 'not_applicable' || (selectedInvoiceForPrint.amount === 0 && selectedInvoiceForPrint.discountType === 'bono')
                           ? `Sesión deducida del Bono prepagado el ${new Date(selectedInvoiceForPrint.paymentDate || selectedInvoiceForPrint.date).toLocaleDateString('es-ES', { day: 'numeric', month: 'long', year: 'numeric' })}. Método de pago: No aplicable (sesión descontada del Bono previamente adquirido).`
-                          : `Recibo de factura pagada el ${new Date(selectedInvoiceForPrint.paymentDate || selectedInvoiceForPrint.date).toLocaleDateString('es-ES', { day: 'numeric', month: 'long', year: 'numeric' })} mediante ${
-                              selectedInvoiceForPrint.paymentMethod === 'card' 
-                                ? 'tarjeta de crédito' 
-                                : selectedInvoiceForPrint.paymentMethod === 'cash' 
-                                  ? 'efectivo' 
-                                  : selectedInvoiceForPrint.paymentMethod === 'gift_card'
-                                    ? 'tarjeta de regalo'
-                                    : 'transferencia bancaria'
-                            }.`
+                          : selectedInvoiceForPrint.amount === 0
+                            ? `Factura emitida y saldada el ${new Date(selectedInvoiceForPrint.paymentDate || selectedInvoiceForPrint.date).toLocaleDateString('es-ES', { day: 'numeric', month: 'long', year: 'numeric' })} con descuento total aplicado (importe neto: 0 €).`
+                            : `Recibo de factura pagada el ${new Date(selectedInvoiceForPrint.paymentDate || selectedInvoiceForPrint.date).toLocaleDateString('es-ES', { day: 'numeric', month: 'long', year: 'numeric' })} mediante ${
+                                selectedInvoiceForPrint.paymentMethod === 'card' 
+                                  ? 'tarjeta de crédito' 
+                                  : selectedInvoiceForPrint.paymentMethod === 'cash' 
+                                    ? 'efectivo' 
+                                    : selectedInvoiceForPrint.paymentMethod === 'gift_card'
+                                      ? 'tarjeta de regalo'
+                                      : 'transferencia bancaria'
+                              }.`
                       }
                     </p>
                   </div>
