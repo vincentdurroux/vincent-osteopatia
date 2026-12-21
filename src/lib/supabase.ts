@@ -261,9 +261,151 @@ function setStoredInvoicePaymentDate(id?: string, invoiceNumber?: string, paymen
   } catch {}
 }
 
-export function normalizeInvoiceDescription(desc?: string): string {
-  if (!desc) return "Sesión de osteopatía";
-  return desc;
+function stripAccentsLower(str: string): string {
+  return str
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isTokenCloseMatch(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (Math.abs(a.length - b.length) > 1 || Math.min(a.length, b.length) < 3) return false;
+  // Allow single insertion/deletion/substitution (e.g. "fehr" vs "feher")
+  let i = 0;
+  let j = 0;
+  let diffs = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      i++;
+      j++;
+    } else {
+      diffs++;
+      if (diffs > 1) return false;
+      if (a.length > b.length) i++;
+      else if (b.length > a.length) j++;
+      else {
+        i++;
+        j++;
+      }
+    }
+  }
+  return diffs + (a.length - i) + (b.length - j) <= 1;
+}
+
+function looksLikeClientNameDescription(desc: string, clientName?: string): boolean {
+  if (!clientName || !clientName.trim()) return false;
+  const normDesc = stripAccentsLower(desc);
+  const normClient = stripAccentsLower(clientName);
+  if (!normDesc || !normClient) return false;
+
+  // If the description contains explicit service/treatment keywords, keep it as a service description
+  const serviceKeywords = [
+    'osteopat',
+    'bono',
+    'sesion',
+    'seance',
+    'session',
+    'tarjeta',
+    'regalo',
+    'cadeau',
+    'gift',
+    'consulta',
+    'massage',
+    'masaje',
+    'domicil',
+    'urgenc',
+    'suivi',
+    'seguimiento',
+    'bilan',
+    'forfait',
+    'paquete',
+    'tratamiento',
+    'terapia',
+    'fisioterap',
+    'pediatr',
+    'embaraz',
+    'grossesse',
+    'deport',
+    'sport',
+  ];
+  if (serviceKeywords.some(kw => normDesc.includes(kw))) {
+    return false;
+  }
+
+  if (normDesc === normClient) return true;
+
+  const descTokens = normDesc.split(' ').filter(t => t.length >= 2);
+  const clientTokens = normClient.split(' ').filter(t => t.length >= 2);
+  if (descTokens.length === 0 || clientTokens.length === 0) return false;
+
+  const matchedTokens = descTokens.filter(dt =>
+    clientTokens.some(ct => isTokenCloseMatch(dt, ct))
+  );
+  // If most or all tokens of the description match the patient's name (e.g. "FEHR Mate" vs "FEHER Mate"), it's the patient's name
+  return matchedTokens.length >= Math.min(descTokens.length, clientTokens.length) && matchedTokens.length / descTokens.length >= 0.6;
+}
+
+export function normalizeInvoiceDescription(desc?: string, clientName?: string): string {
+  const trimmed = (desc || '').trim();
+  if (!trimmed) return "Sesión de osteopatía";
+
+  const lower = stripAccentsLower(trimmed);
+
+  // Preserve Gift Card invoice descriptions
+  if (lower.includes('tarjeta') || lower.includes('regalo') || lower.includes('cadeau') || lower.includes('gift')) {
+    return trimmed;
+  }
+
+  // Standardize Bono deductions (0 EUR sessions deducted from a Bono)
+  const isBonoDeduction =
+    lower.includes('decompt') ||
+    lower.includes('descontad') ||
+    lower.includes('deducid') ||
+    lower.includes('deducted') ||
+    lower.includes('redemption');
+  if (isBonoDeduction && (lower.includes('bono') || lower.includes('sesion') || lower.includes('seance') || lower.includes('session'))) {
+    return "Sesión de osteopatía (descontada del Bono)";
+  }
+
+  // Standardize Bono package purchases so they always clearly include "osteopatía"
+  if (
+    lower.includes('bono 5') ||
+    (lower.includes('bono') && (lower.includes('5 sesion') || lower.includes('5 seance') || lower.includes('5 session') || /\b5\b/.test(lower)))
+  ) {
+    return "Bono 5 sesiones de osteopatía";
+  }
+  if (
+    lower.includes('bono 3') ||
+    (lower.includes('bono') && (lower.includes('3 sesion') || lower.includes('3 seance') || lower.includes('3 session') || /\b3\b/.test(lower)))
+  ) {
+    return "Bono 3 sesiones de osteopatía";
+  }
+  if (lower.includes('bono') && !lower.includes('osteopat')) {
+    return `${trimmed} de osteopatía`;
+  }
+
+  // Standardize generic French/English session titles to Spanish for invoices
+  if (
+    lower === 'seance d osteopathie' ||
+    lower === 'seance dosteopathie' ||
+    lower === 'consultation d osteopathie' ||
+    lower === 'consultation dosteopathie' ||
+    lower === 'osteopathy session' ||
+    lower === 'sesion de osteopatia'
+  ) {
+    return "Sesión de osteopatía";
+  }
+
+  // Never display the patient's name as the service description
+  if (looksLikeClientNameDescription(trimmed, clientName)) {
+    return "Sesión de osteopatía";
+  }
+
+  return trimmed;
 }
 
 export function mapInvoiceFromDB(i: any): Invoice {
@@ -275,7 +417,8 @@ export function mapInvoiceFromDB(i: any): Invoice {
   // (e.g. Bono package purchases of 160 € / 250 € where "Générer la facture" was clicked)
   const isBonoPurchaseDesc = (desc.includes('forfait') && desc.includes('bono')) || 
                              desc.includes('bono ostéopathie') || 
-                             (desc.includes('bono') && !desc.includes('décompt') && !desc.includes('decompt'));
+                             desc.includes('bono osteopat') ||
+                             (desc.includes('bono') && !desc.includes('décompt') && !desc.includes('decompt') && !desc.includes('descontad') && !desc.includes('deducid') && !desc.includes('deducted'));
   if ((isNaN(rawAmount) || rawAmount === 0) && isBonoPurchaseDesc) {
     if (desc.includes('5') || label.includes('5')) {
       rawAmount = 250;
@@ -296,7 +439,7 @@ export function mapInvoiceFromDB(i: any): Invoice {
       i.payment_method === 'not_applicable' ||
       (i.discountType === 'bono' && isZeroAmount) ||
       (i.discount_type === 'bono' && isZeroAmount) ||
-      (desc.includes('décomptée') || desc.includes('decomptée') || desc.includes('décompté') || desc.includes('decompté'))
+      (desc.includes('décomptée') || desc.includes('decomptée') || desc.includes('décompté') || desc.includes('decompté') || desc.includes('descontad') || desc.includes('deducid'))
     )
   );
 
@@ -304,6 +447,7 @@ export function mapInvoiceFromDB(i: any): Invoice {
   const invId = String(i.id);
   const invNum = isRedemption ? (i.invoiceNumber || i.invoice_number || '') : (i.invoiceNumber || i.invoice_number || i.invoicenumber || `FAC-${i.id}`);
   const status = i.status || 'paid';
+  const resolvedClientName = i.clientName || i.client_name || i.clientname || '';
 
   const rawLang = String(i.language || '');
   const embeddedPaymentDate = rawLang.includes('|pay:') ? rawLang.split('|pay:')[1]?.trim() : undefined;
@@ -325,7 +469,7 @@ export function mapInvoiceFromDB(i: any): Invoice {
     id: invId,
     invoiceNumber: invNum,
     clientId: String(i.clientId || i.client_id || i.clientid || ''),
-    clientName: i.clientName || i.client_name || i.clientname || '',
+    clientName: resolvedClientName,
     date: normalizedDate,
     paymentDate: normalizedPayDate,
     amount: finalAmount,
@@ -335,7 +479,7 @@ export function mapInvoiceFromDB(i: any): Invoice {
     discountLabel: i.discountLabel || i.discount_label || (isRedemption ? 'Décompté sur Bono' : undefined),
     status,
     paymentMethod: isRedemption ? 'not_applicable' : (i.paymentMethod || i.payment_method || i.paymentmethod || 'card'),
-    description: normalizeInvoiceDescription(i.description),
+    description: normalizeInvoiceDescription(i.description, resolvedClientName),
     language: 'es',
     quantity: Number(i.quantity) || 1,
     noteId: i.noteId || i.note_id || undefined,
@@ -2154,7 +2298,7 @@ export const api = {
             const mapped = mapInvoiceFromDB(row);
             return {
               ...mapped,
-              description: normalizeInvoiceDescription(mapped.description),
+              description: normalizeInvoiceDescription(mapped.description, mapped.clientName),
               language: 'es' as const,
               quantity: 1,
             };
@@ -2182,7 +2326,7 @@ export const api = {
     const rawLocal = loadLocal('invoices', mockInvoices);
     const localInvoices: Invoice[] = rawLocal.map(loc => ({
       ...loc,
-      description: normalizeInvoiceDescription(loc.description),
+      description: normalizeInvoiceDescription(loc.description, loc.clientName),
       language: 'es' as const,
       quantity: 1,
     }));
@@ -2274,7 +2418,7 @@ export const api = {
           status: newInvoice.status || 'paid',
           paymentMethod: newInvoice.paymentMethod || 'card',
           payment_method: newInvoice.paymentMethod || 'card',
-          description: normalizeInvoiceDescription(newInvoice.description),
+          description: normalizeInvoiceDescription(newInvoice.description, newInvoice.clientName),
           language: normalizedPaymentDate ? `es|pay:${normalizedPaymentDate}` : 'es',
           quantity: 1,
           noteId: newInvoice.noteId || null,
@@ -2380,7 +2524,7 @@ export const api = {
           status: normalizedInvoice.status || 'paid',
           paymentMethod: normalizedInvoice.paymentMethod || 'card',
           payment_method: normalizedInvoice.paymentMethod || 'card',
-          description: normalizeInvoiceDescription(normalizedInvoice.description),
+          description: normalizeInvoiceDescription(normalizedInvoice.description, normalizedInvoice.clientName),
           language: normalizedPaymentDate ? `es|pay:${normalizedPaymentDate}` : 'es',
           quantity: 1,
           originalAmount: Number(normalizedInvoice.originalAmount ?? normalizedInvoice.amount) || 0,

@@ -1512,29 +1512,35 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
   function formatLocalizedBonoText(text?: string, targetLang: Language = lang): string {
     if (!text) return '';
     const lower = text.toLowerCase();
+
+    // Never rewrite Gift Card descriptions
+    if (lower.includes('tarjeta') || lower.includes('regalo') || lower.includes('cadeau') || lower.includes('gift')) {
+      return text;
+    }
+
     const t = translations[targetLang]?.admin?.billing;
+
+    // Bono redemptions / deductions (check BEFORE Bono 3/5 package titles)
+    if (lower.includes('décompté') || lower.includes('decompté') || lower.includes('descontad') || lower.includes('deducid') || lower.includes('deducted') || lower.includes('redemption')) {
+      if (lower.includes('séance') || lower.includes('sesión') || lower.includes('sesion') || lower.includes('session')) {
+        const base = t?.sessionDeductedFromBono || 'Séance décomptée du Bono ({bonoType})';
+        return base.replace('{bonoType}', 'Bono');
+      }
+      return t?.bonoRedemptionLabel || text;
+    }
 
     // Exact matches or variations for Bono packages
     if (lower.includes('bono 3') || lower.includes('3 séances') || lower.includes('3 sesiones') || lower.includes('3 sessions')) {
-      if (lower.includes('160') || lower.includes('forfait') || lower.includes('paquete') || lower.includes('package') || lower.includes('ostéopathie') || lower.includes('osteopatía') || lower.includes('osteopathy')) {
+      if (lower.includes('160') || lower.includes('forfait') || lower.includes('paquete') || lower.includes('package') || lower.includes('ostéopathie') || lower.includes('osteopatía') || lower.includes('osteopatia') || lower.includes('osteopathy')) {
         return t?.bono3Description || text;
       }
       return t?.bono3Label || text;
     }
     if (lower.includes('bono 5') || lower.includes('5 séances') || lower.includes('5 sesiones') || lower.includes('5 sessions')) {
-      if (lower.includes('250') || lower.includes('forfait') || lower.includes('paquete') || lower.includes('package') || lower.includes('ostéopathie') || lower.includes('osteopatía') || lower.includes('osteopathy')) {
+      if (lower.includes('250') || lower.includes('forfait') || lower.includes('paquete') || lower.includes('package') || lower.includes('ostéopathie') || lower.includes('osteopatía') || lower.includes('osteopatia') || lower.includes('osteopathy')) {
         return t?.bono5Description || text;
       }
       return t?.bono5Label || text;
-    }
-
-    // Bono redemptions / deductions
-    if (lower.includes('décompté') || lower.includes('decompté') || lower.includes('descontado') || lower.includes('deducted') || lower.includes('redemption')) {
-      if (lower.includes('séance') || lower.includes('sesión') || lower.includes('session')) {
-        const base = t?.sessionDeductedFromBono || 'Séance décomptée du Bono ({bonoType})';
-        return base.replace('{bonoType}', 'Bono');
-      }
-      return t?.bonoRedemptionLabel || text;
     }
 
     return text;
@@ -2144,15 +2150,15 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
           finalOriginal = 60;
           finalDiscount = 60;
           finalDiscType = 'bono';
-          finalDiscLabel = `Décompté sur ${formatLocalizedBonoText(client.bonoType, lang) || 'Bono'}`;
-          finalDescription = `Séance décomptée du Bono (${formatLocalizedBonoText(client.bonoType, lang) || 'Bono'})`;
+          finalDiscLabel = `Descontado de ${formatLocalizedBonoText(client.bonoType, 'es') || 'Bono'}`;
+          finalDescription = 'Sesión de osteopatía (descontada del Bono)';
           finalPaymentMethod = 'not_applicable';
           isRedemption = true;
         }
 
         if (newInvoiceBillingPlan === 'bono3' || newInvoiceBillingPlan === 'bono5') {
           const totalSessions = newInvoiceBillingPlan === 'bono3' ? 3 : 5;
-          const bonoTitle = newInvoiceBillingPlan === 'bono3' ? 'Bono 3 séances' : 'Bono 5 séances';
+          const bonoTitle = newInvoiceBillingPlan === 'bono3' ? 'Bono 3 sesiones' : 'Bono 5 sesiones';
           
           const purchaseInvoice = await api.createInvoice({
             clientId: client.id,
@@ -2166,7 +2172,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
             paymentMethod: newInvoice.paymentMethod,
             date: newInvoice.date || new Date().toISOString().split('T')[0],
             paymentDate: newInvoice.status === 'paid' ? (newInvoice.paymentDate || newInvoice.date || new Date().toISOString().split('T')[0]) : undefined,
-            description: `Bono Ostéopathie - Forfait ${totalSessions} séances`,
+            description: `Bono ${totalSessions} sesiones de osteopatía`,
             language: 'es',
             quantity: 1,
             eventId: newInvoice.eventId || undefined,
@@ -2240,7 +2246,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
             paymentMethod: finalPaymentMethod,
             date: newInvoice.date || new Date().toISOString().split('T')[0],
             paymentDate: newInvoice.status === 'paid' ? (newInvoice.paymentDate || newInvoice.date || new Date().toISOString().split('T')[0]) : undefined,
-            description: normalizeInvoiceDescription(formatLocalizedBonoText(finalDescription, lang)),
+            description: normalizeInvoiceDescription(formatLocalizedBonoText(finalDescription, 'es'), client.name),
             language: 'es',
             quantity: 1,
             noteId: newInvoice.eventId || undefined,
@@ -2326,7 +2332,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
 
         if (inlineBillingPlan === 'bono3' || inlineBillingPlan === 'bono5') {
           const totalSessions = inlineBillingPlan === 'bono3' ? 3 : 5;
-          const bonoTitle = inlineBillingPlan === 'bono3' ? 'Bono 3 séances' : 'Bono 5 séances';
+          const bonoTitle = inlineBillingPlan === 'bono3' ? 'Bono 3 sesiones' : 'Bono 5 sesiones';
           const purchaseAmount = inlineBillingPlan === 'bono3' ? 160 : 250;
           const originalAmount = inlineBillingPlan === 'bono3' ? 180 : 300;
           const discountAmount = inlineBillingPlan === 'bono3' ? 20 : 50;
@@ -2343,7 +2349,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
             paymentMethod: inlineInvoicePaymentMethod,
             date: noteDateStr,
             paymentDate: inlineInvoiceStatus === 'paid' ? (inlineInvoicePaymentDate || noteDateStr) : undefined,
-            description: `Bono Ostéopathie - Forfait ${totalSessions} séances`,
+            description: `Bono ${totalSessions} sesiones de osteopatía`,
             language: 'es',
             quantity: 1,
             noteId: note.id,
@@ -2391,7 +2397,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
           return;
         }
         
-        let finalDescription = translations[lang as Language].invoice.serviceDescription;
+        let finalDescription = 'Sesión de osteopatía';
         let finalAmount = Number(inlineInvoiceAmount);
         let finalOriginal = Number(inlineInvoiceOriginalAmount);
         let finalDiscount = Number(inlineInvoiceDiscountAmount);
@@ -2405,8 +2411,8 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
           finalOriginal = 60;
           finalDiscount = 60;
           finalDiscType = 'bono';
-          finalDiscLabel = `Décompté sur ${formatLocalizedBonoText(selectedClient.bonoType, lang) || 'Bono'}`;
-          finalDescription = `Séance décomptée du Bono (${formatLocalizedBonoText(selectedClient.bonoType, lang) || 'Bono'})`;
+          finalDiscLabel = `Descontado de ${formatLocalizedBonoText(selectedClient.bonoType, 'es') || 'Bono'}`;
+          finalDescription = 'Sesión de osteopatía (descontada del Bono)';
           finalPaymentMethod = 'not_applicable';
           isRedemption = true;
         }
@@ -2424,7 +2430,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
           paymentMethod: finalPaymentMethod,
           date: noteDateStr,
           paymentDate: inlineInvoiceStatus === 'paid' ? (inlineInvoicePaymentDate || noteDateStr) : undefined,
-          description: normalizeInvoiceDescription(formatLocalizedBonoText(finalDescription, lang)),
+          description: normalizeInvoiceDescription(formatLocalizedBonoText(finalDescription, 'es'), selectedClient.name),
           language: 'es',
           quantity: 1,
           noteId: note.id,
@@ -2681,7 +2687,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
           ? ((editingInvoice.paymentDate || editingInvoice.date || '').split('T')[0] || undefined)
           : undefined,
         language: 'es',
-        description: normalizeInvoiceDescription(editingInvoice.description),
+        description: normalizeInvoiceDescription(editingInvoice.description, clientName),
         quantity: 1,
       });
 
@@ -2707,7 +2713,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
           status: newStatus,
           paymentDate: newStatus === 'paid' ? (invoice.paymentDate || new Date().toISOString().split('T')[0]) : undefined,
           language: 'es',
-          description: normalizeInvoiceDescription(invoice.description),
+          description: normalizeInvoiceDescription(invoice.description, invoice.clientName),
           quantity: 1,
         });
         setInvoices(prev => sortInvoicesByDate(prev.map(i => i.id === updated.id ? updated : i), false));
@@ -5939,15 +5945,23 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                             onClick={() => {
                                               if (!selectedClient) return;
                                               const isoDate = `${evDate.getFullYear()}-${String(evDate.getMonth() + 1).padStart(2, '0')}-${String(evDate.getDate()).padStart(2, '0')}`;
+                                              const hasRemainingBono = selectedClient.hasBono && (selectedClient.bonoSessionsRemaining ?? 0) > 0;
                                               setNewInvoice(prev => ({
                                                 ...prev,
                                                 clientId: selectedClient.id,
                                                 date: isoDate,
                                                 paymentDate: isoDate,
                                                 eventId: ev.id,
-                                                description: ev.summary || prev.description,
+                                                originalAmount: 60,
+                                                discountType: 'none',
+                                                discountAmount: 0,
+                                                discountLabel: '',
+                                                amount: hasRemainingBono ? 0 : 60,
+                                                description: hasRemainingBono
+                                                  ? 'Sesión de osteopatía (descontada del Bono)'
+                                                  : 'Sesión de osteopatía',
                                               }));
-                                              setNewInvoiceBillingPlan(selectedClient.hasBono && (selectedClient.bonoSessionsRemaining ?? 0) > 0 ? 'deduct_bono' : 'single');
+                                              setNewInvoiceBillingPlan(hasRemainingBono ? 'deduct_bono' : 'single');
                                               setNewInvoiceIncludeToday(true);
                                               setIsAddInvoiceOpen(true);
                                             }}
@@ -10733,9 +10747,9 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                   originalAmount: 60,
                                   discountType: 'custom',
                                   discountAmount: 60,
-                                  discountLabel: translations[lang].admin.billing.deductedFromBono.replace('{bonoType}', bonoInfo.bonoType),
+                                  discountLabel: translations.es.admin.billing.deductedFromBono.replace('{bonoType}', formatLocalizedBonoText(bonoInfo.bonoType, 'es') || 'Bono'),
                                   amount: 0,
-                                  description: translations[lang].admin.billing.sessionDeductedFromBono.replace('{bonoType}', bonoInfo.bonoType),
+                                  description: 'Sesión de osteopatía (descontada del Bono)',
                                 }));
                               }}
                               className={`p-2.5 rounded-xl border text-left transition-all ${
@@ -10763,9 +10777,9 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                     originalAmount: 180,
                                     discountType: 'custom',
                                     discountAmount: 20,
-                                    discountLabel: translations[lang].admin.billing.bono3Label,
+                                    discountLabel: 'Bono 3 sesiones',
                                     amount: 160,
-                                    description: translations[lang].admin.billing.bono3Description,
+                                    description: 'Bono 3 sesiones de osteopatía',
                                   }));
                                 }}
                                 className={`p-2.5 rounded-xl border text-left transition-all ${
@@ -10793,9 +10807,9 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                     originalAmount: 300,
                                     discountType: 'custom',
                                     discountAmount: 50,
-                                    discountLabel: translations[lang].admin.billing.bono5Label,
+                                    discountLabel: 'Bono 5 sesiones',
                                     amount: 250,
-                                    description: translations[lang].admin.billing.bono5Description,
+                                    description: 'Bono 5 sesiones de osteopatía',
                                   }));
                                 }}
                                 className={`p-2.5 rounded-xl border text-left transition-all ${
@@ -11904,7 +11918,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                       <tr className="border-b border-black/5 text-gray-700">
                         <td className="py-4">
                           <p className="font-bold">
-                            {normalizeInvoiceDescription(formatLocalizedBonoText(selectedInvoiceForPrint.description, lang))}
+                            {normalizeInvoiceDescription(formatLocalizedBonoText(selectedInvoiceForPrint.description, 'es'), selectedInvoiceForPrint.clientName)}
                           </p>
                         </td>
                         <td className="py-4 text-center font-medium">
@@ -11922,7 +11936,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                               <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[9px] font-bold uppercase">
                                 {selectedInvoiceForPrint.discountType === 'bono' ? 'Bono' : 'Descuento'}
                               </span>
-                              {formatLocalizedBonoText(selectedInvoiceForPrint.discountLabel, lang) || (selectedInvoiceForPrint.discountType === 'bono' ? 'Bono aplicado' : 'Descuento aplicado')}
+                              {formatLocalizedBonoText(selectedInvoiceForPrint.discountLabel, 'es') || (selectedInvoiceForPrint.discountType === 'bono' ? 'Bono aplicado' : 'Descuento aplicado')}
                             </p>
                           </td>
                           <td className="py-3 text-center text-[10px] text-emerald-700 font-medium">-</td>
