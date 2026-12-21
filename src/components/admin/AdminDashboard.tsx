@@ -4210,14 +4210,60 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
       .join('');
 
     printWindow.document.write(`
+      <!DOCTYPE html>
       <html>
         <head>
+          <meta charset="utf-8" />
+          <meta name="viewport" content="width=device-width, initial-scale=1.0" />
           <title>Facture ${selectedInvoiceForPrint.invoiceNumber}</title>
           <style>
             ${styles}
-            @page { margin: 0; size: A4; }
-            body { margin: 0; padding: 0; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
-            #print-wrapper { padding: 20mm; background: white; min-height: 297mm; }
+            @page { size: A4 portrait; margin: 14mm; }
+            *, *::before, *::after { box-sizing: border-box; }
+            html, body {
+              margin: 0 !important;
+              padding: 0 !important;
+              height: auto !important;
+              min-height: 0 !important;
+              background: white !important;
+              -webkit-print-color-adjust: exact !important;
+              print-color-adjust: exact !important;
+            }
+            #print-wrapper {
+              width: 100%;
+              max-width: 182mm;
+              margin: 0 auto;
+              padding: 12mm;
+              background: white;
+              height: auto;
+              min-height: 0;
+            }
+            #print-wrapper table {
+              min-width: 0 !important;
+              width: 100% !important;
+            }
+            #print-wrapper .overflow-x-auto {
+              overflow: visible !important;
+              margin-left: 0 !important;
+              margin-right: 0 !important;
+            }
+            @media print {
+              html, body {
+                width: 100% !important;
+                height: auto !important;
+                min-height: 0 !important;
+                overflow: visible !important;
+              }
+              #print-wrapper {
+                max-width: 100% !important;
+                padding: 0 !important;
+                margin: 0 !important;
+                height: auto !important;
+                min-height: 0 !important;
+                break-inside: avoid;
+                page-break-inside: avoid;
+              }
+            }
           </style>
         </head>
         <body>
@@ -4225,10 +4271,13 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
             ${element.innerHTML}
           </div>
           <script>
+            window.onafterprint = function() {
+              try { window.close(); } catch (e) {}
+            };
             setTimeout(() => {
+              window.focus();
               window.print();
-              window.close();
-            }, 250);
+            }, 300);
           </script>
         </body>
       </html>
@@ -4261,14 +4310,52 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
     const period = formatRecapPeriodTitle(selectedRecapForPrint);
 
     printWindow.document.write(`
+      <!DOCTYPE html>
       <html>
         <head>
+          <meta charset="utf-8" />
+          <meta name="viewport" content="width=device-width, initial-scale=1.0" />
           <title>${period}</title>
           <style>
             ${styles}
-            @page { margin: 0; size: A4; }
-            body { margin: 0; padding: 0; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
-            #print-wrapper { padding: 20mm; background: white; min-height: 297mm; }
+            @page { size: A4 portrait; margin: 14mm; }
+            *, *::before, *::after { box-sizing: border-box; }
+            html, body {
+              margin: 0 !important;
+              padding: 0 !important;
+              height: auto !important;
+              min-height: 0 !important;
+              background: white !important;
+              -webkit-print-color-adjust: exact !important;
+              print-color-adjust: exact !important;
+            }
+            #print-wrapper {
+              width: 100%;
+              max-width: 182mm;
+              margin: 0 auto;
+              padding: 12mm;
+              background: white;
+              height: auto;
+              min-height: 0;
+            }
+            #print-wrapper table {
+              min-width: 0 !important;
+              width: 100% !important;
+            }
+            #print-wrapper .overflow-x-auto {
+              overflow: visible !important;
+              margin-left: 0 !important;
+              margin-right: 0 !important;
+            }
+            @media print {
+              #print-wrapper {
+                max-width: 100% !important;
+                padding: 0 !important;
+                margin: 0 !important;
+                height: auto !important;
+                min-height: 0 !important;
+              }
+            }
           </style>
         </head>
         <body>
@@ -4276,10 +4363,13 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
             ${element.innerHTML}
           </div>
           <script>
+            window.onafterprint = function() {
+              try { window.close(); } catch (e) {}
+            };
             setTimeout(() => {
+              window.focus();
               window.print();
-              window.close();
-            }, 250);
+            }, 300);
           </script>
         </body>
       </html>
