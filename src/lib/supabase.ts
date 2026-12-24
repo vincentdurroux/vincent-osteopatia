@@ -445,7 +445,10 @@ export function mapInvoiceFromDB(i: any): Invoice {
 
   const finalAmount = isRedemption ? 0 : (isNaN(rawAmount) ? 0 : rawAmount);
   const invId = String(i.id);
-  const invNum = isRedemption ? (i.invoiceNumber || i.invoice_number || '') : (i.invoiceNumber || i.invoice_number || i.invoicenumber || `FAC-${i.id}`);
+  const rawInvNum = String(i.invoiceNumber || i.invoice_number || i.invoicenumber || '').trim();
+  const invNum = isRedemption
+    ? (rawInvNum && !rawInvNum.startsWith('BONO-') ? rawInvNum : '')
+    : (rawInvNum || `FAC-${i.id}`);
   const status = i.status || 'paid';
   const resolvedClientName = i.clientName || i.client_name || i.clientname || '';
 
@@ -478,7 +481,15 @@ export function mapInvoiceFromDB(i: any): Invoice {
     discountType: i.discountType || i.discount_type || (isRedemption ? 'bono' : undefined),
     discountLabel: i.discountLabel || i.discount_label || (isRedemption ? 'Décompté sur Bono' : undefined),
     status,
-    paymentMethod: isRedemption ? 'not_applicable' : (i.paymentMethod || i.payment_method || i.paymentmethod || 'card'),
+    paymentMethod: (() => {
+      if (isRedemption) return 'not_applicable';
+      const rawCamelPm = i.paymentMethod ? String(i.paymentMethod) : '';
+      const rawSnakePm = i.payment_method || i.paymentmethod ? String(i.payment_method || i.paymentmethod) : '';
+      if (rawSnakePm === 'gift_card' || rawSnakePm === 'not_applicable' || rawSnakePm === 'bono') {
+        return rawSnakePm as Invoice['paymentMethod'];
+      }
+      return (rawCamelPm || rawSnakePm || 'card') as Invoice['paymentMethod'];
+    })(),
     description: normalizeInvoiceDescription(i.description, resolvedClientName),
     language: 'es',
     quantity: Number(i.quantity) || 1,
@@ -862,6 +873,15 @@ async function executeResilientInsert(
             }
           }
 
+          // 8. Check constraint violation on invoices.paymentMethod (DB check allows only card/cash/transfer/null; payment_method holds extended methods like gift_card / not_applicable)
+          if (res.error.code === '23514' || fullMsg.includes('check constraint')) {
+            if (table === 'invoices' && fullMsg.includes('paymentMethod') && currentPayload.paymentMethod !== null) {
+              console.warn(`[Supabase Auto-Heal] paymentMethod "${currentPayload.paymentMethod}" rejected by check constraint. Nulling camelCase paymentMethod and keeping payment_method.`);
+              currentPayload.paymentMethod = null;
+              continue;
+            }
+          }
+
           // Non-recoverable error for this payload, break to next candidate payload
           break;
         }
@@ -960,6 +980,15 @@ async function executeResilientUpdate(
             if ('note_id' in currentPayload) { delete currentPayload.note_id; stripped = true; }
             if ('noteId' in currentPayload) { delete currentPayload.noteId; stripped = true; }
             if (stripped) continue;
+          }
+
+          // Check constraint violation on invoices.paymentMethod during update
+          if (res.error.code === '23514' || fullMsg.includes('check constraint')) {
+            if (table === 'invoices' && fullMsg.includes('paymentMethod') && currentPayload.paymentMethod !== null) {
+              console.warn(`[Supabase Auto-Heal] Update paymentMethod "${currentPayload.paymentMethod}" rejected by check constraint. Nulling camelCase paymentMethod and keeping payment_method.`);
+              currentPayload.paymentMethod = null;
+              continue;
+            }
           }
 
           // Fallback matching by invoice_number if id update failed
@@ -2264,8 +2293,9 @@ export const api = {
       try {
         const { data } = await supabase.from('invoices').select('invoiceNumber, invoice_number');
         for (const row of data || []) {
-          const raw = row.invoiceNumber || row.invoice_number || '';
-          const match = String(raw).match(/\d+$/);
+          const raw = String(row.invoiceNumber || row.invoice_number || '').trim();
+          if (!/^FAC-\d{4}-\d+$/i.test(raw)) continue;
+          const match = raw.match(/\d+$/);
           if (match) {
             const num = parseInt(match[0], 10);
             if (num > maxNum) maxNum = num;
@@ -2279,7 +2309,9 @@ export const api = {
     // 2. Inspect local invoices
     const localInvoices = loadLocal('invoices', []);
     for (const inv of localInvoices) {
-      const match = String(inv.invoiceNumber || '').match(/\d+$/);
+      const raw = String(inv.invoiceNumber || '').trim();
+      if (!/^FAC-\d{4}-\d+$/i.test(raw)) continue;
+      const match = raw.match(/\d+$/);
       if (match) {
         const num = parseInt(match[0], 10);
         if (num > maxNum) maxNum = num;
@@ -2305,13 +2337,13 @@ export const api = {
           });
           
           const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-          const activeRemoteInvoices = remoteInvoices.filter(i => !isDeletedTombstone('invoices', i.id, i.invoiceNumber));
+          // Only match tombstones by unique UUID id (never by invoiceNumber, which gets reused when creating a new invoice!)
+          const activeRemoteInvoices = remoteInvoices.filter(i => !isDeletedTombstone('invoices', i.id));
           
-          // Background cleanup of any deleted invoice that might still be in remote DB
-          const deletedRemotes = remoteInvoices.filter(i => isDeletedTombstone('invoices', i.id, i.invoiceNumber));
+          // Background cleanup of any deleted invoice (by unique UUID only) that might still be in remote DB
+          const deletedRemotes = remoteInvoices.filter(i => isDeletedTombstone('invoices', i.id));
           for (const d of deletedRemotes) {
             if (UUID_REGEX.test(d.id)) supabase.from('invoices').delete().eq('id', d.id).then(() => {});
-            if (d.invoiceNumber) supabase.from('invoices').delete().eq('invoiceNumber', d.invoiceNumber).then(() => {});
           }
 
           return sortInvoicesByDate(activeRemoteInvoices, false);
@@ -2362,6 +2394,9 @@ export const api = {
       paymentMethod: isRedemption ? 'not_applicable' : invoice.paymentMethod,
     };
 
+    // Clear any stale tombstone for this id or reused invoiceNumber before saving
+    removeDeletedTombstone('invoices', newInvoice.id, newInvoice.invoiceNumber);
+
     setStoredInvoicePaymentDate(newInvoice.id, newInvoice.invoiceNumber, normalizedPaymentDate || null);
 
     // Save locally immediately to guarantee persistence
@@ -2394,11 +2429,21 @@ export const api = {
           } catch {}
         }
 
+        // Supabase camelCase column "paymentMethod" has a CHECK constraint allowing only 'card' | 'cash' | 'transfer' | NULL.
+        // Extended payment methods ('gift_card', 'not_applicable', etc.) are persisted safely in "payment_method" while setting "paymentMethod" to NULL.
+        const rawPm = newInvoice.paymentMethod || 'card';
+        const dbCamelPm = (rawPm === 'card' || rawPm === 'cash' || rawPm === 'transfer') ? rawPm : null;
+        // "invoiceNumber" is NOT NULL + UNIQUE in Supabase; 0 EUR Bono redemptions get a unique BONO- ID that never consumes a FAC sequence number.
+        const dbInvoiceNum =
+          newInvoice.invoiceNumber && newInvoice.invoiceNumber.trim()
+            ? newInvoice.invoiceNumber.trim()
+            : `BONO-${newInvoice.id.replace(/[^a-zA-Z0-9]/g, '').slice(0, 10).toUpperCase()}`;
+
         // Complete matching payload with BOTH camelCase and snake_case for full DB schema compatibility
         const cleanPayload: Record<string, any> = {
           id: newInvoice.id,
-          invoiceNumber: newInvoice.invoiceNumber,
-          invoice_number: newInvoice.invoiceNumber,
+          invoiceNumber: dbInvoiceNum,
+          invoice_number: dbInvoiceNum,
           clientId: validClientId,
           client_id: validClientId,
           clientName: newInvoice.clientName,
@@ -2416,8 +2461,8 @@ export const api = {
           discountLabel: newInvoice.discountLabel || null,
           discount_label: newInvoice.discountLabel || null,
           status: newInvoice.status || 'paid',
-          paymentMethod: newInvoice.paymentMethod || 'card',
-          payment_method: newInvoice.paymentMethod || 'card',
+          paymentMethod: dbCamelPm,
+          payment_method: rawPm,
           description: normalizeInvoiceDescription(newInvoice.description, newInvoice.clientName),
           language: normalizedPaymentDate ? `es|pay:${normalizedPaymentDate}` : 'es',
           noteId: newInvoice.noteId || null,
@@ -2437,8 +2482,10 @@ export const api = {
             clientName: newInvoice.clientName || mapped.clientName,
             date: normalizedDate,
             paymentDate: normalizedPaymentDate,
+            paymentMethod: mapped.paymentMethod || newInvoice.paymentMethod,
             noteId: newInvoice.noteId || mapped.noteId,
           };
+          removeDeletedTombstone('invoices', finalInvoice.id, finalInvoice.invoiceNumber);
           setStoredInvoicePaymentDate(finalInvoice.id, finalInvoice.invoiceNumber, normalizedPaymentDate || null);
           const fresh = loadLocal('invoices', []);
           const fIdx = fresh.findIndex(i => i.id === finalInvoice.id || (finalInvoice.invoiceNumber && i.invoiceNumber === finalInvoice.invoiceNumber));
@@ -2447,10 +2494,12 @@ export const api = {
           saveLocal('invoices', fresh);
           return finalInvoice;
         } else {
-          console.warn('[createInvoice] Supabase resilient insert error:', result.error);
+          console.error('[createInvoice] Supabase resilient insert error:', result.error);
+          throw new Error(result.error?.message || 'Erreur lors de l’enregistrement de la facture dans la base de données.');
         }
       } catch (err) {
-        console.warn('Supabase createInvoice exception:', err);
+        console.error('Supabase createInvoice exception:', err);
+        throw err;
       }
     }
 
@@ -2507,9 +2556,16 @@ export const api = {
           } catch {}
         }
 
+        const rawPm = normalizedInvoice.paymentMethod || 'card';
+        const dbCamelPm = (rawPm === 'card' || rawPm === 'cash' || rawPm === 'transfer') ? rawPm : null;
+        const dbInvoiceNum =
+          normalizedInvoice.invoiceNumber && normalizedInvoice.invoiceNumber.trim()
+            ? normalizedInvoice.invoiceNumber.trim()
+            : `BONO-${normalizedInvoice.id.replace(/[^a-zA-Z0-9]/g, '').slice(0, 10).toUpperCase()}`;
+
         const cleanPayload: Record<string, any> = {
-          invoiceNumber: normalizedInvoice.invoiceNumber,
-          invoice_number: normalizedInvoice.invoiceNumber,
+          invoiceNumber: dbInvoiceNum,
+          invoice_number: dbInvoiceNum,
           clientId: validClientId,
           client_id: validClientId,
           clientName: normalizedInvoice.clientName,
@@ -2519,8 +2575,8 @@ export const api = {
           payment_date: normalizedPaymentDate || null,
           amount: Number(normalizedInvoice.amount) || 0,
           status: normalizedInvoice.status || 'paid',
-          paymentMethod: normalizedInvoice.paymentMethod || 'card',
-          payment_method: normalizedInvoice.paymentMethod || 'card',
+          paymentMethod: dbCamelPm,
+          payment_method: rawPm,
           description: normalizeInvoiceDescription(normalizedInvoice.description, normalizedInvoice.clientName),
           language: normalizedPaymentDate ? `es|pay:${normalizedPaymentDate}` : 'es',
           originalAmount: Number(normalizedInvoice.originalAmount ?? normalizedInvoice.amount) || 0,
@@ -2571,9 +2627,8 @@ export const api = {
     const targetNum = invoiceNumber || target?.invoiceNumber || (id.startsWith('FAC-') ? id : undefined);
     const targetId = target?.id || id;
 
-    // Record tombstones immediately so it can never resurrect
+    // Record tombstone ONLY for the unique row ID (never for invoiceNumber, which gets reused by future invoices)
     addDeletedTombstone('invoices', targetId);
-    if (targetNum) addDeletedTombstone('invoices', targetNum);
 
     if (isSupabaseConfigured && supabase) {
       try {

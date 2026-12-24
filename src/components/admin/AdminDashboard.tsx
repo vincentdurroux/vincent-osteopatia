@@ -1140,6 +1140,8 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
   }, [selectedClient?.id]);
   
   const [isAddInvoiceOpen, setIsAddInvoiceOpen] = useState(false);
+  const [isSubmittingInvoice, setIsSubmittingInvoice] = useState(false);
+  const [invoiceFormError, setInvoiceFormError] = useState<string | null>(null);
   const [newInvoiceBillingPlan, setNewInvoiceBillingPlan] = useState<'single' | 'bono3' | 'bono5' | 'deduct_bono' | 'custom'>('single');
   const [newInvoiceIncludeToday, setNewInvoiceIncludeToday] = useState<boolean>(true);
   const [newInvoice, setNewInvoice] = useState({
@@ -2129,14 +2131,51 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
   // Create invoice
   const handleAddInvoice = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newInvoice.clientId || newInvoice.amount === undefined) return;
-    
-    const client = clients.find(c => c.id === newInvoice.clientId);
-    if (!client) return;
-    
+    if (isSubmittingInvoice) return;
+    setInvoiceFormError(null);
+
+    if (!newInvoice.clientId || newInvoice.amount === undefined) {
+      setInvoiceFormError(
+        lang === 'fr'
+          ? 'Veuillez sélectionner un patient et vérifier le montant.'
+          : lang === 'es'
+          ? 'Por favor, seleccione un paciente y verifique el importe.'
+          : 'Please select a patient and verify the amount.'
+      );
+      return;
+    }
+
+    const client =
+      clients.find(c => c.id === newInvoice.clientId) ||
+      (selectedClient && selectedClient.id === newInvoice.clientId ? selectedClient : undefined);
+    if (!client) {
+      setInvoiceFormError(
+        lang === 'fr'
+          ? 'Patient introuvable. Veuillez le sélectionner à nouveau dans la liste.'
+          : lang === 'es'
+          ? 'Paciente no encontrado. Por favor, selecciónelo de nuevo en la lista.'
+          : 'Patient not found. Please select them again from the list.'
+      );
+      return;
+    }
+
+    const clientBonoInfo = getClientActiveBonoInfo(client);
+    const effectiveBillingPlan =
+      newInvoiceBillingPlan === 'deduct_bono' && !(clientBonoInfo.hasBono && clientBonoInfo.remaining > 0)
+        ? 'single'
+        : newInvoiceBillingPlan;
+
     const executeInvoiceCreation = async () => {
+      setIsSubmittingInvoice(true);
+      setInvoiceFormError(null);
       try {
-        let finalDescription = newInvoice.description;
+        const cleanInvoiceDate = (newInvoice.date || new Date().toISOString().split('T')[0]).split('T')[0];
+        const cleanPaymentDate =
+          newInvoice.status === 'paid'
+            ? (newInvoice.paymentDate || cleanInvoiceDate).split('T')[0]
+            : undefined;
+
+        let finalDescription = newInvoice.description || 'Sesión de osteopatía';
         let finalAmount = Number(newInvoice.amount);
         let finalOriginal = Number(newInvoice.originalAmount || newInvoice.amount);
         let finalDiscount = Number(newInvoice.discountAmount || 0);
@@ -2145,7 +2184,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
         let finalPaymentMethod = newInvoice.paymentMethod;
         let isRedemption = false;
 
-        if (newInvoiceBillingPlan === 'deduct_bono') {
+        if (effectiveBillingPlan === 'deduct_bono') {
           finalAmount = 0;
           finalOriginal = 60;
           finalDiscount = 60;
@@ -2156,22 +2195,22 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
           isRedemption = true;
         }
 
-        if (newInvoiceBillingPlan === 'bono3' || newInvoiceBillingPlan === 'bono5') {
-          const totalSessions = newInvoiceBillingPlan === 'bono3' ? 3 : 5;
-          const bonoTitle = newInvoiceBillingPlan === 'bono3' ? 'Bono 3 sesiones' : 'Bono 5 sesiones';
-          
+        if (effectiveBillingPlan === 'bono3' || effectiveBillingPlan === 'bono5') {
+          const totalSessions = effectiveBillingPlan === 'bono3' ? 3 : 5;
+          const bonoTitle = effectiveBillingPlan === 'bono3' ? 'Bono 3 sesiones' : 'Bono 5 sesiones';
+
           const purchaseInvoice = await api.createInvoice({
             clientId: client.id,
             clientName: client.name,
-            amount: newInvoiceBillingPlan === 'bono3' ? 160 : 250,
-            originalAmount: newInvoiceBillingPlan === 'bono3' ? 180 : 300,
-            discountAmount: newInvoiceBillingPlan === 'bono3' ? 20 : 50,
+            amount: effectiveBillingPlan === 'bono3' ? 160 : 250,
+            originalAmount: effectiveBillingPlan === 'bono3' ? 180 : 300,
+            discountAmount: effectiveBillingPlan === 'bono3' ? 20 : 50,
             discountType: 'bono',
             discountLabel: bonoTitle,
             status: newInvoice.status || 'paid',
             paymentMethod: newInvoice.paymentMethod,
-            date: newInvoice.date || new Date().toISOString().split('T')[0],
-            paymentDate: newInvoice.status === 'paid' ? (newInvoice.paymentDate || newInvoice.date || new Date().toISOString().split('T')[0]) : undefined,
+            date: cleanInvoiceDate,
+            paymentDate: cleanPaymentDate,
             description: `Bono ${totalSessions} sesiones de osteopatía`,
             language: 'es',
             quantity: 1,
@@ -2181,7 +2220,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
           });
 
           let remaining = totalSessions;
-          const targetToday = newInvoice.date || new Date().toISOString().split('T')[0];
+          const targetToday = cleanInvoiceDate;
           const existingDates = client.bonoRedeemedDates || [];
           let updatedDates = [...existingDates];
 
@@ -2244,8 +2283,8 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
             discountLabel: isDiscounted ? finalDiscLabel : undefined,
             status: newInvoice.status || 'paid',
             paymentMethod: finalPaymentMethod,
-            date: newInvoice.date || new Date().toISOString().split('T')[0],
-            paymentDate: newInvoice.status === 'paid' ? (newInvoice.paymentDate || newInvoice.date || new Date().toISOString().split('T')[0]) : undefined,
+            date: cleanInvoiceDate,
+            paymentDate: cleanPaymentDate,
             description: normalizeInvoiceDescription(formatLocalizedBonoText(finalDescription, 'es'), client.name),
             language: 'es',
             quantity: 1,
@@ -2254,10 +2293,10 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
             isBonoRedemption: isRedemption,
           });
 
-          if (newInvoiceBillingPlan === 'deduct_bono' && client.hasBono) {
+          if (effectiveBillingPlan === 'deduct_bono' && client.hasBono) {
             const currentRem = client.bonoSessionsRemaining ?? 1;
             const newRemaining = Math.max(0, currentRem - 1);
-            const targetDate = newInvoice.date || new Date().toISOString().split('T')[0];
+            const targetDate = cleanInvoiceDate;
             const existingDates = client.bonoRedeemedDates || [];
             const newDates = Array.from(new Set([...existingDates, targetDate]));
 
@@ -2276,8 +2315,10 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
         }
 
         setIsAddInvoiceOpen(false);
+        setInvoiceFormError(null);
         setNewInvoiceBillingPlan('single');
         setNewInvoiceIncludeToday(true);
+        const todayStr = new Date().toISOString().split('T')[0];
         setNewInvoice({
           clientId: '',
           amount: 60,
@@ -2290,18 +2331,26 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
           description: "Sesión de osteopatía",
           language: 'es',
           quantity: 1,
-          date: new Date().toISOString().split('T')[0],
-          paymentDate: new Date().toISOString().split('T')[0],
+          date: todayStr,
+          paymentDate: todayStr,
           eventId: '',
         });
-      } catch (err) {
+      } catch (err: any) {
         console.error('Failed to create invoice:', err);
+        setInvoiceFormError(
+          lang === 'fr'
+            ? `Impossible d'enregistrer la facture (${err?.message || 'erreur réseau ou base de données'}). Veuillez réessayer.`
+            : lang === 'es'
+            ? `No se pudo guardar la factura (${err?.message || 'error de base de datos'}). Inténtelo de nuevo.`
+            : `Could not save invoice (${err?.message || 'database error'}). Please try again.`
+        );
+      } finally {
+        setIsSubmittingInvoice(false);
       }
     };
 
-    if (newInvoiceBillingPlan === 'deduct_bono') {
-      const bonoInfo = getClientActiveBonoInfo(client);
-      const remainingAfter = Math.max(0, bonoInfo.remaining - 1);
+    if (effectiveBillingPlan === 'deduct_bono') {
+      const remainingAfter = Math.max(0, clientBonoInfo.remaining - 1);
 
       setConfirmDialog({
         isOpen: true,
@@ -5690,13 +5739,15 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                 const timeStr = `${evDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} - ${new Date(ev.end).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
                                 const getLocalDateStr = (dStr?: string) => {
                                   if (!dStr) return '';
+                                  const trimmed = String(dStr).trim();
+                                  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
                                   try {
-                                    const d = new Date(dStr);
-                                    if (isNaN(d.getTime())) return dStr.split('T')[0] || '';
+                                    const d = new Date(trimmed);
+                                    if (isNaN(d.getTime())) return trimmed.split('T')[0] || '';
                                     const pad = (n: number) => n < 10 ? '0' + n : String(n);
                                     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
                                   } catch {
-                                    return dStr.split('T')[0] || '';
+                                    return trimmed.split('T')[0] || '';
                                   }
                                 };
                                 const evDateStr = getLocalDateStr(ev.start);
@@ -6045,6 +6096,8 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                                 date: isoDate,
                                                 paymentDate: isoDate,
                                                 eventId: ev.id,
+                                                status: 'paid',
+                                                paymentMethod: 'card',
                                                 originalAmount: 60,
                                                 discountType: 'none',
                                                 discountAmount: 0,
@@ -6056,6 +6109,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                               }));
                                               setNewInvoiceBillingPlan(hasRemainingBono ? 'deduct_bono' : 'single');
                                               setNewInvoiceIncludeToday(true);
+                                              setInvoiceFormError(null);
                                               setIsAddInvoiceOpen(true);
                                             }}
                                             className="text-emerald-800 hover:text-emerald-950 font-bold inline-flex items-center gap-1 bg-emerald-50 hover:bg-emerald-100 px-2 py-0.5 rounded-lg border border-emerald-200/80 transition-all cursor-pointer text-[10px]"
@@ -8276,7 +8330,29 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
 
               {billingSubTab === 'invoices' && (
                 <button
-                  onClick={() => setIsAddInvoiceOpen(true)}
+                  onClick={() => {
+                    const todayStr = new Date().toISOString().split('T')[0];
+                    setNewInvoiceBillingPlan('single');
+                    setNewInvoiceIncludeToday(true);
+                    setInvoiceFormError(null);
+                    setNewInvoice({
+                      clientId: '',
+                      amount: 60,
+                      originalAmount: 60,
+                      discountAmount: 0,
+                      discountType: 'none',
+                      discountLabel: '',
+                      status: 'paid',
+                      paymentMethod: 'card',
+                      description: 'Sesión de osteopatía',
+                      language: 'es',
+                      quantity: 1,
+                      date: todayStr,
+                      paymentDate: todayStr,
+                      eventId: '',
+                    });
+                    setIsAddInvoiceOpen(true);
+                  }}
                   className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2.5 bg-primary text-white rounded-2xl text-xs font-bold uppercase tracking-wider hover:bg-primary/95 transition-all shadow-md shadow-primary/10 whitespace-nowrap cursor-pointer"
                 >
                   <Plus size={16} className="shrink-0" />
@@ -10656,7 +10732,12 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              onClick={() => setIsAddInvoiceOpen(false)}
+              onClick={() => {
+                if (!isSubmittingInvoice) {
+                  setInvoiceFormError(null);
+                  setIsAddInvoiceOpen(false);
+                }
+              }}
               className="absolute inset-0 bg-black/40 backdrop-blur-sm"
             />
             <motion.div
@@ -10698,9 +10779,12 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                     value={newInvoice.clientId}
                     onChange={(e) => {
                       const selectedId = e.target.value;
+                      setInvoiceFormError(null);
+                      setNewInvoiceBillingPlan('single');
                       setNewInvoice(prev => ({
                         ...prev,
                         clientId: selectedId,
+                        eventId: '',
                         originalAmount: 60,
                         discountType: 'none',
                         discountAmount: 0,
@@ -10742,18 +10826,24 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                               const selEventId = e.target.value;
                               const selEvent = clientEvents.find(ev => ev.id === selEventId);
                               if (selEvent) {
-                                const eventDate = selEvent.start.split('T')[0];
+                                const evD = new Date(selEvent.start);
+                                const eventDate = isNaN(evD.getTime())
+                                  ? selEvent.start.split('T')[0]
+                                  : `${evD.getFullYear()}-${String(evD.getMonth() + 1).padStart(2, '0')}-${String(evD.getDate()).padStart(2, '0')}`;
                                 setNewInvoice(prev => ({
                                   ...prev,
                                   eventId: selEventId,
                                   date: eventDate,
+                                  paymentDate: eventDate,
                                   description: "Sesión de osteopatía",
                                 }));
                               } else {
+                                const todayStr = new Date().toISOString().split('T')[0];
                                 setNewInvoice(prev => ({
                                   ...prev,
                                   eventId: '',
-                                  date: new Date().toISOString().split('T')[0],
+                                  date: todayStr,
+                                  paymentDate: todayStr,
                                   description: "Sesión de osteopatía",
                                 }));
                               }
@@ -10782,7 +10872,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                       <input
                         type="date"
                         required
-                        value={newInvoice.date}
+                        value={(newInvoice.date || '').split('T')[0]}
                         onChange={(e) => setNewInvoice(prev => ({ ...prev, date: e.target.value }))}
                         className="w-full p-2.5 bg-white rounded-xl border border-black/10 text-xs focus:outline-none focus:ring-1 focus:ring-primary transition-all"
                       />
@@ -10976,6 +11066,8 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                             </label>
                             <input
                               type="number"
+                              step="any"
+                              min="0"
                               value={newInvoice.discountAmount}
                               onChange={(e) => {
                                 const disc = Number(e.target.value);
@@ -11084,24 +11176,39 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                   </div>
                 )}
 
+                {invoiceFormError && (
+                  <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 font-medium flex items-start gap-2">
+                    <AlertTriangle size={14} className="shrink-0 mt-0.5 text-rose-600" />
+                    <span>{invoiceFormError}</span>
+                  </div>
+                )}
+
                 <div className="flex flex-col-reverse sm:flex-row gap-2.5 sm:gap-3 pt-4">
                   <button
                     type="button"
-                    onClick={() => setIsAddInvoiceOpen(false)}
-                    className="w-full sm:flex-1 py-3 bg-secondary text-gray-600 rounded-2xl text-xs font-bold uppercase tracking-wider hover:bg-black/5 transition-all text-center cursor-pointer"
+                    disabled={isSubmittingInvoice}
+                    onClick={() => {
+                      setInvoiceFormError(null);
+                      setIsAddInvoiceOpen(false);
+                    }}
+                    className="w-full sm:flex-1 py-3 bg-secondary text-gray-600 rounded-2xl text-xs font-bold uppercase tracking-wider hover:bg-black/5 transition-all text-center cursor-pointer disabled:opacity-50"
                   >
                     {lang === 'fr' ? 'Annuler' : lang === 'es' ? 'Cancelar' : 'Cancel'}
                   </button>
                   <button
                     type="submit"
-                    className={`w-full sm:flex-1 py-3 px-4 text-white rounded-2xl text-xs font-bold uppercase tracking-wider transition-all shadow-md text-center whitespace-nowrap cursor-pointer ${
+                    disabled={isSubmittingInvoice}
+                    className={`w-full sm:flex-1 py-3 px-4 text-white rounded-2xl text-xs font-bold uppercase tracking-wider transition-all shadow-md text-center whitespace-nowrap cursor-pointer disabled:opacity-60 inline-flex items-center justify-center gap-2 ${
                       newInvoiceBillingPlan === 'deduct_bono'
                         ? 'bg-emerald-600 hover:bg-emerald-700'
                         : 'bg-primary hover:bg-primary/95'
                     }`}
                   >
+                    {isSubmittingInvoice && <RefreshCw size={13} className="animate-spin shrink-0" />}
                     <span className="whitespace-nowrap">
-                      {newInvoiceBillingPlan === 'deduct_bono'
+                      {isSubmittingInvoice
+                        ? (lang === 'fr' ? 'Enregistrement...' : lang === 'es' ? 'Guardando...' : 'Saving...')
+                        : newInvoiceBillingPlan === 'deduct_bono'
                         ? (translations[lang]?.admin?.billing?.confirmBonoDeductionAction || (lang === 'fr' ? 'Confirmer le décompte' : lang === 'es' ? 'Confirmar descuento' : 'Confirm Deduction'))
                         : (lang === 'fr' ? 'Générer la facture' : lang === 'es' ? 'Generar factura' : 'Generate invoice')}
                     </span>
@@ -12183,32 +12290,50 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                 </div>
 
                 {/* KPI Metrics */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-3">
-                  <div className="bg-[#f4f4ec] p-3.5 rounded-2xl border border-black/5">
-                    <p className="text-[9px] uppercase font-bold text-emerald-800">
-                      {lang === 'fr' ? 'Chiffre d\'affaires Encaissé' : lang === 'es' ? 'Total Cobrado' : 'Total Collected'}
-                    </p>
-                    <p className="text-lg font-bold font-serif text-emerald-700 mt-1">
-                      {selectedRecapForPrint.collectedTotal !== undefined ? selectedRecapForPrint.collectedTotal : selectedRecapForPrint.total} €
-                    </p>
-                  </div>
-                  <div className="bg-[#f4f4ec] p-3.5 rounded-2xl border border-black/5">
-                    <p className="text-[9px] uppercase font-bold text-amber-800">
-                      {lang === 'fr' ? 'En attente' : lang === 'es' ? 'Pendiente' : 'Pending'}
-                    </p>
-                    <p className="text-lg font-bold font-serif text-amber-700 mt-1">
-                      {selectedRecapForPrint.pendingTotal || 0} €
-                    </p>
-                  </div>
-                  <div className="bg-[#f4f4ec] p-3.5 rounded-2xl border border-black/5">
-                    <p className="text-[9px] uppercase font-bold text-gray-400">
-                      {lang === 'fr' ? 'Total Facturé' : lang === 'es' ? 'Total Facturado' : 'Total Invoiced'}
-                    </p>
-                    <p className="text-lg font-bold font-serif text-primary mt-1">
-                      {selectedRecapForPrint.total} €
-                    </p>
-                  </div>
-                </div>
+                {(() => {
+                  const collectedAmt = selectedRecapForPrint.collectedTotal !== undefined ? selectedRecapForPrint.collectedTotal : selectedRecapForPrint.total;
+                  const collectedVat = collectedAmt - (collectedAmt / 1.21);
+                  const collectedHt = collectedAmt / 1.21;
+                  return (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 print:grid-cols-4 gap-2.5 sm:gap-3">
+                      <div className="bg-[#f4f4ec] p-3.5 rounded-2xl border border-black/5">
+                        <p className="text-[9px] uppercase font-bold text-emerald-800">
+                          {lang === 'fr' ? "CA Encaissé (TTC)" : lang === 'es' ? 'Total Cobrado' : 'Total Collected'}
+                        </p>
+                        <p className="text-lg font-bold font-serif text-emerald-700 mt-1">
+                          {collectedAmt} €
+                        </p>
+                        <p className="text-[9px] text-gray-500 mt-0.5">
+                          {lang === 'fr' ? `HT : ${collectedHt.toFixed(2)} €` : lang === 'es' ? `Base : ${collectedHt.toFixed(2)} €` : `Net: ${collectedHt.toFixed(2)} €`}
+                        </p>
+                      </div>
+                      <div className="bg-[#f4f4ec] p-3.5 rounded-2xl border border-black/5">
+                        <p className="text-[9px] uppercase font-bold text-primary/80">
+                          {lang === 'fr' ? 'TVA encaissée (21%)' : lang === 'es' ? 'IVA cobrado (21%)' : 'VAT Collected (21%)'}
+                        </p>
+                        <p className="text-lg font-bold font-serif text-primary mt-1">
+                          {collectedVat.toFixed(2)} €
+                        </p>
+                      </div>
+                      <div className="bg-[#f4f4ec] p-3.5 rounded-2xl border border-black/5">
+                        <p className="text-[9px] uppercase font-bold text-amber-800">
+                          {lang === 'fr' ? 'En attente' : lang === 'es' ? 'Pendiente' : 'Pending'}
+                        </p>
+                        <p className="text-lg font-bold font-serif text-amber-700 mt-1">
+                          {selectedRecapForPrint.pendingTotal || 0} €
+                        </p>
+                      </div>
+                      <div className="bg-[#f4f4ec] p-3.5 rounded-2xl border border-black/5">
+                        <p className="text-[9px] uppercase font-bold text-gray-400">
+                          {lang === 'fr' ? 'Total Facturé' : lang === 'es' ? 'Total Facturado' : 'Total Invoiced'}
+                        </p>
+                        <p className="text-lg font-bold font-serif text-primary mt-1">
+                          {selectedRecapForPrint.total} €
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Detailed Invoices List */}
                 <div className="space-y-3">
@@ -12216,23 +12341,25 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                     {lang === 'fr' ? `Détail des factures (${selectedRecapForPrint.invoices.length})` : lang === 'es' ? `Detalle de facturas (${selectedRecapForPrint.invoices.length})` : `Invoice details (${selectedRecapForPrint.invoices.length})`}
                   </h3>
                   <div className="overflow-x-auto -mx-1 sm:mx-0">
-                    <table className="w-full border-collapse text-xs min-w-[480px]">
+                    <table className="w-full border-collapse text-xs min-w-[540px]">
                       <thead>
                         <tr className="border-b-2 border-primary/20 text-left font-bold text-gray-400 uppercase text-[9px] tracking-wider">
-                          <th className="py-2">{lang === 'fr' ? 'N° Facture' : lang === 'es' ? 'Factura' : 'Invoice'}</th>
-                          <th className="py-2">{lang === 'fr' ? 'Patient' : lang === 'es' ? 'Paciente' : 'Patient'}</th>
-                          <th className="py-2">{lang === 'fr' ? 'Date' : lang === 'es' ? 'Fecha' : 'Date'}</th>
-                          <th className="py-2">{lang === 'fr' ? 'Règlement' : lang === 'es' ? 'Pago' : 'Payment'}</th>
-                          <th className="py-2 text-center">{lang === 'fr' ? 'Statut' : lang === 'es' ? 'Estado' : 'Status'}</th>
-                          <th className="py-2 text-right">{lang === 'fr' ? 'Montant' : lang === 'es' ? 'Importe' : 'Amount'}</th>
+                          <th className="py-2 pr-2">{lang === 'fr' ? 'N° Facture' : lang === 'es' ? 'Factura' : 'Invoice'}</th>
+                          <th className="py-2 pr-2">{lang === 'fr' ? 'Patient' : lang === 'es' ? 'Paciente' : 'Patient'}</th>
+                          <th className="py-2 pr-2">{lang === 'fr' ? 'Date' : lang === 'es' ? 'Fecha' : 'Date'}</th>
+                          <th className="py-2 pr-2">{lang === 'fr' ? 'Règlement' : lang === 'es' ? 'Pago' : 'Payment'}</th>
+                          <th className="py-2 px-1 text-center">{lang === 'fr' ? 'Statut' : lang === 'es' ? 'Estado' : 'Status'}</th>
+                          <th className="py-2 pl-2 text-right whitespace-nowrap">{lang === 'fr' ? 'TVA (21%)' : lang === 'es' ? 'IVA (21%)' : 'VAT (21%)'}</th>
+                          <th className="py-2 pl-2 text-right whitespace-nowrap">{lang === 'fr' ? 'Montant' : lang === 'es' ? 'Importe' : 'Amount'}</th>
                         </tr>
                       </thead>
                       <tbody>
                         {selectedRecapForPrint.invoices.map((inv, invIdx) => {
                           const isZeroBono = Boolean((inv.isBonoRedemption && inv.amount === 0) || (inv.amount === 0 && inv.discountType === 'bono'));
+                          const rowVat = !isZeroBono && inv.amount > 0 ? inv.amount - (inv.amount / 1.21) : 0;
                           return (
                           <tr key={inv.id ? `${inv.id}-${invIdx}` : `recap-inv-${invIdx}`} className="border-b border-black/5 text-gray-700">
-                            <td className="py-2 font-bold text-primary">
+                            <td className="py-2 pr-2 font-bold text-primary whitespace-nowrap">
                               {isZeroBono ? (
                                 <span className="text-[10px] font-bold text-emerald-800 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
                                   Bono
@@ -12241,9 +12368,9 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                 inv.invoiceNumber
                               )}
                             </td>
-                            <td className="py-2 font-medium">{inv.clientName}</td>
-                            <td className="py-2 text-gray-500">{new Date(inv.date).toLocaleDateString(lang === 'fr' ? 'fr-FR' : lang === 'es' ? 'es-ES' : 'en-US')}</td>
-                            <td className="py-2">
+                            <td className="py-2 pr-2 font-medium">{inv.clientName}</td>
+                            <td className="py-2 pr-2 text-gray-500 whitespace-nowrap">{new Date(inv.date).toLocaleDateString(lang === 'fr' ? 'fr-FR' : lang === 'es' ? 'es-ES' : 'en-US')}</td>
+                            <td className="py-2 pr-2">
                               <span className="text-[10px] font-medium uppercase">
                                 {isZeroBono || inv.paymentMethod === 'not_applicable'
                                   ? (lang === 'fr' ? 'Non applicable' : lang === 'es' ? 'No aplicable' : 'N/A')
@@ -12252,7 +12379,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                     inv.paymentMethod === 'gift_card' ? 'Tarjeta de regalo' : (lang === 'fr' ? 'Virement' : lang === 'es' ? 'Transferencia' : 'Transfer')}
                               </span>
                             </td>
-                            <td className="py-2 text-center font-bold">
+                            <td className="py-2 px-1 text-center font-bold whitespace-nowrap">
                               <span className={`text-[9px] px-1.5 py-0.5 rounded-full ${
                                 isZeroBono || inv.status === 'paid' 
                                   ? 'bg-emerald-100 text-emerald-800' 
@@ -12261,7 +12388,10 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                                 {isZeroBono ? (lang === 'fr' ? 'Réglé (Bono)' : lang === 'es' ? 'Pagada (Bono)' : 'Settled (Bono)') : inv.status === 'paid' ? (lang === 'fr' ? 'Réglée' : lang === 'es' ? 'Pagada' : 'Paid') : (lang === 'fr' ? 'En attente' : lang === 'es' ? 'Pendiente' : 'Pending')}
                               </span>
                             </td>
-                            <td className="py-2 text-right font-bold">
+                            <td className="py-2 pl-2 text-right text-gray-600 tabular-nums whitespace-nowrap">
+                              {`${rowVat.toFixed(2)} €`}
+                            </td>
+                            <td className="py-2 pl-2 text-right font-bold tabular-nums whitespace-nowrap">
                               {isZeroBono ? (
                                 <span className="text-emerald-800 text-[10px]">0 € (Bono)</span>
                               ) : (
@@ -12272,6 +12402,27 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                           );
                         })}
                       </tbody>
+                      {selectedRecapForPrint.invoices.length > 0 && (() => {
+                        const totalVatAll = selectedRecapForPrint.invoices.reduce((sum, inv) => {
+                          const isZB = Boolean((inv.isBonoRedemption && inv.amount === 0) || (inv.amount === 0 && inv.discountType === 'bono'));
+                          return sum + (!isZB && inv.amount > 0 ? inv.amount - (inv.amount / 1.21) : 0);
+                        }, 0);
+                        return (
+                          <tfoot>
+                            <tr className="border-t-2 border-primary/20 bg-[#f8f8f2] font-bold text-primary">
+                              <td colSpan={5} className="py-2.5 pr-2 text-[10px] uppercase tracking-wider">
+                                {lang === 'fr' ? 'Total période' : lang === 'es' ? 'Total período' : 'Period Total'}
+                              </td>
+                              <td className="py-2.5 pl-2 text-right tabular-nums whitespace-nowrap">
+                                {totalVatAll.toFixed(2)} €
+                              </td>
+                              <td className="py-2.5 pl-2 text-right tabular-nums whitespace-nowrap">
+                                {selectedRecapForPrint.total} €
+                              </td>
+                            </tr>
+                          </tfoot>
+                        );
+                      })()}
                     </table>
                   </div>
                 </div>
