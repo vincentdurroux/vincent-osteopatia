@@ -2420,11 +2420,8 @@ export const api = {
           payment_method: newInvoice.paymentMethod || 'card',
           description: normalizeInvoiceDescription(newInvoice.description, newInvoice.clientName),
           language: normalizedPaymentDate ? `es|pay:${normalizedPaymentDate}` : 'es',
-          quantity: 1,
           noteId: newInvoice.noteId || null,
           note_id: newInvoice.noteId || null,
-          eventId: newInvoice.eventId || newInvoice.noteId || null,
-          event_id: newInvoice.eventId || newInvoice.noteId || null,
         };
 
         const result = await executeResilientInsert('invoices', [cleanPayload]);
@@ -2526,7 +2523,6 @@ export const api = {
           payment_method: normalizedInvoice.paymentMethod || 'card',
           description: normalizeInvoiceDescription(normalizedInvoice.description, normalizedInvoice.clientName),
           language: normalizedPaymentDate ? `es|pay:${normalizedPaymentDate}` : 'es',
-          quantity: 1,
           originalAmount: Number(normalizedInvoice.originalAmount ?? normalizedInvoice.amount) || 0,
           original_amount: Number(normalizedInvoice.originalAmount ?? normalizedInvoice.amount) || 0,
           discountAmount: Number(normalizedInvoice.discountAmount ?? 0),
@@ -2672,7 +2668,14 @@ export const api = {
         }
 
         if (!error && data) {
-          const filteredData = data.filter((row: any) => row.id !== '00000000-0000-4000-8000-743567000001' && row.summary !== '__SYS_TELEGRAM_CONFIG__');
+          const filteredData = data.filter((row: any) => {
+            const sum = String(row.summary || '');
+            return (
+              row.id !== '00000000-0000-4000-8000-743567000001' &&
+              row.id !== '00000000-0000-4000-8000-6763616c0001' &&
+              !sum.startsWith('__SYS_')
+            );
+          });
           const remoteEvents = filteredData.map(row => enrichEvent(mapEventFromDB(row)));
           return remoteEvents.sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime());
         }
@@ -2681,7 +2684,14 @@ export const api = {
       }
     }
     return localEvents
-      .filter(ev => ev.id !== '00000000-0000-4000-8000-743567000001' && ev.summary !== '__SYS_TELEGRAM_CONFIG__')
+      .filter(ev => {
+        const sum = String(ev.summary || '');
+        return (
+          ev.id !== '00000000-0000-4000-8000-743567000001' &&
+          ev.id !== '00000000-0000-4000-8000-6763616c0001' &&
+          !sum.startsWith('__SYS_')
+        );
+      })
       .map(enrichEvent)
       .sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime());
   },
@@ -2912,12 +2922,12 @@ export const api = {
     if (isSupabaseConfigured && supabase) {
       try {
         const { data, error } = await supabase
-          .from('client_notes')
-          .select('content')
-          .eq('id', 'gcal_deleted_events')
+          .from('calendar_events')
+          .select('description')
+          .eq('id', '00000000-0000-4000-8000-6763616c0001')
           .maybeSingle();
-        if (!error && data?.content) {
-          const parsed = JSON.parse(data.content);
+        if (!error && data?.description) {
+          const parsed = JSON.parse(data.description);
           if (Array.isArray(parsed)) {
             remoteList = parsed.filter(t => t && Number(t.deletedAt || 0) >= cutoff);
           }
@@ -2994,14 +3004,16 @@ export const api = {
 
     if (isSupabaseConfigured && supabase) {
       try {
-        await supabase.from('client_notes').upsert({
-          id: 'gcal_deleted_events',
-          date: new Date().toISOString(),
-          motif: '[GCAL_DELETED] Tombstones Google Calendar',
-          anamnese: '',
-          treatment: '',
-          content: JSON.stringify(nextList),
-          category: 'general',
+        await supabase.from('calendar_events').upsert({
+          id: '00000000-0000-4000-8000-6763616c0001',
+          summary: '__SYS_GCAL_DELETED__',
+          description: JSON.stringify(nextList),
+          start: '2000-01-01T00:00:00.000Z',
+          end: '2000-01-01T00:01:00.000Z',
+          client_id: null,
+          clientId: null,
+          client_name: null,
+          clientName: null,
         });
       } catch (err) {
         console.warn('Supabase recordDeletedCalendarEvent exception:', err);
@@ -3035,14 +3047,16 @@ export const api = {
 
     if (isSupabaseConfigured && supabase) {
       try {
-        await supabase.from('client_notes').upsert({
-          id: 'gcal_deleted_events',
-          date: new Date().toISOString(),
-          motif: '[GCAL_DELETED] Tombstones Google Calendar',
-          anamnese: '',
-          treatment: '',
-          content: JSON.stringify(nextList),
-          category: 'general',
+        await supabase.from('calendar_events').upsert({
+          id: '00000000-0000-4000-8000-6763616c0001',
+          summary: '__SYS_GCAL_DELETED__',
+          description: JSON.stringify(nextList),
+          start: '2000-01-01T00:00:00.000Z',
+          end: '2000-01-01T00:01:00.000Z',
+          client_id: null,
+          clientId: null,
+          client_name: null,
+          clientName: null,
         });
       } catch (err) {
         console.warn('Supabase markDeletedCalendarEventSynced exception:', err);
@@ -3118,14 +3132,16 @@ export const api = {
 
   // ==========================================
   // GIFT CARDS (TARJETAS REGALO - SOLO ESPAÑOL)
+  // Stored in calendar_events with summary prefix "__SYS_GIFT_CARD__:"
+  // (calendar_events allows client_id = null, unlike client_notes which enforces NOT NULL FK to clients)
   // ==========================================
   async getGiftCards(): Promise<GiftCard[]> {
-    const parseGiftCardRow = (row: any): GiftCard | null => {
+    const parseGiftCardPayload = (rawJson: any, fallbackId: string, fallbackDate?: string): GiftCard | null => {
       try {
-        if (!row?.content || typeof row.content !== 'string') return null;
-        const parsed = JSON.parse(row.content);
+        if (!rawJson || typeof rawJson !== 'string') return null;
+        const parsed = JSON.parse(rawJson);
         if (!parsed || !parsed.code) return null;
-        const cleanId = String(parsed.id || String(row.id || '').replace(/^giftcard_/, ''));
+        const cleanId = String(parsed.id || fallbackId.replace(/^giftcard_/, ''));
         return {
           id: cleanId,
           code: String(parsed.code),
@@ -3139,7 +3155,7 @@ export const api = {
           personalMessage: String(parsed.personalMessage || ''),
           issueDate: String(parsed.issueDate || new Date().toISOString().split('T')[0]).split('T')[0],
           expiryDate: String(parsed.expiryDate || '').split('T')[0],
-          theme: parsed.theme || 'terracotta',
+          theme: parsed.theme || 'ivory',
           status: parsed.status || 'active',
           redeemedAt: parsed.redeemedAt || undefined,
           notes: parsed.notes || undefined,
@@ -3150,7 +3166,7 @@ export const api = {
           paymentStatus: parsed.paymentStatus || 'paid',
           paymentDate: parsed.paymentDate ? String(parsed.paymentDate).split('T')[0] : undefined,
           syncWithBilling: parsed.syncWithBilling !== undefined ? Boolean(parsed.syncWithBilling) : true,
-          createdAt: parsed.createdAt || row.date || new Date().toISOString(),
+          createdAt: parsed.createdAt || fallbackDate || new Date().toISOString(),
         };
       } catch {
         return null;
@@ -3160,14 +3176,14 @@ export const api = {
     if (isSupabaseConfigured && supabase) {
       try {
         const { data, error } = await supabase
-          .from('client_notes')
+          .from('calendar_events')
           .select('*')
-          .like('id', 'giftcard_%')
-          .order('date', { ascending: false });
+          .like('summary', '__SYS_GIFT_CARD__:%')
+          .order('created_at', { ascending: false });
 
         if (!error && data) {
           const cards = data
-            .map(parseGiftCardRow)
+            .map((row: any) => parseGiftCardPayload(row.description, String(row.id || ''), row.created_at))
             .filter((c): c is GiftCard => Boolean(c) && !isDeletedTombstone('gift_cards', c!.id, c!.code));
           return cards.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
         }
@@ -3181,7 +3197,9 @@ export const api = {
   },
 
   async saveGiftCard(card: GiftCard): Promise<GiftCard> {
-    const cleanId = card.id.replace(/^giftcard_/, '') || crypto.randomUUID();
+    const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    const rawId = (card.id || '').replace(/^giftcard_/, '');
+    const cleanId = UUID_REGEX.test(rawId) ? rawId : crypto.randomUUID();
     const normalizedCard: GiftCard = {
       ...card,
       id: cleanId,
@@ -3194,22 +3212,25 @@ export const api = {
 
     if (isSupabaseConfigured && supabase) {
       try {
-        const rowId = `giftcard_${normalizedCard.id}`;
         const payload = {
-          id: rowId,
-          date: `${normalizedCard.issueDate}T12:00:00.000Z`,
-          motif: `[TARJETA_REGALO] ${normalizedCard.code} - ${normalizedCard.recipientName || 'Sin destinatario'}`,
-          anamnese: normalizedCard.recipientName || '',
-          treatment: normalizedCard.serviceLabel || '',
-          content: JSON.stringify(normalizedCard),
-          category: 'general',
+          id: normalizedCard.id,
+          summary: `__SYS_GIFT_CARD__:${normalizedCard.code}`,
+          description: JSON.stringify(normalizedCard),
+          start: '2000-01-01T00:00:00.000Z',
+          end: '2000-01-01T00:01:00.000Z',
+          client_id: null,
+          clientId: null,
+          client_name: null,
+          clientName: null,
         };
-        const { error } = await supabase.from('client_notes').upsert(payload);
+        const { error } = await supabase.from('calendar_events').upsert(payload);
         if (error) {
           console.warn('Supabase saveGiftCard error:', error);
+          throw new Error(error.message || 'Error guardando tarjeta regalo en Supabase');
         }
       } catch (err) {
         console.warn('Supabase saveGiftCard exception:', err);
+        throw err;
       }
     }
 
@@ -3228,7 +3249,10 @@ export const api = {
 
     if (isSupabaseConfigured && supabase) {
       try {
-        await supabase.from('client_notes').delete().in('id', [`giftcard_${cleanId}`, cleanId]);
+        await supabase.from('calendar_events').delete().eq('id', cleanId);
+        if (code) {
+          await supabase.from('calendar_events').delete().eq('summary', `__SYS_GIFT_CARD__:${code}`);
+        }
       } catch (err) {
         console.warn('Supabase deleteGiftCard exception:', err);
       }

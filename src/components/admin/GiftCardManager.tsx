@@ -850,10 +850,10 @@ export default function GiftCardManager({
       .channel('giftcards-billing-sync')
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'client_notes' },
+        { event: '*', schema: 'public', table: 'calendar_events' },
         payload => {
-          const rowId = String((payload.new as any)?.id || (payload.old as any)?.id || '');
-          if (rowId.startsWith('giftcard_')) {
+          const summary = String((payload.new as any)?.summary || (payload.old as any)?.summary || '');
+          if (summary.startsWith('__SYS_GIFT_CARD__:')) {
             loadGiftCards();
           }
         }
@@ -1125,10 +1125,12 @@ export default function GiftCardManager({
       });
 
       if (syncWithBilling && invoiceSyncResult.invoiceNumber) {
+        const statusTxt =
+          baseCard.paymentStatus === 'pending' ? ' (en attente de paiement / pendiente)' : '';
         showFeedback(
           existing
-            ? `Tarjeta ${saved.code} y factura ${invoiceSyncResult.invoiceNumber} actualizadas.`
-            : `Tarjeta ${saved.code} guardada y sincronizada con la factura ${invoiceSyncResult.invoiceNumber}.`
+            ? `Tarjeta ${saved.code} y factura ${invoiceSyncResult.invoiceNumber}${statusTxt} actualizadas.`
+            : `Tarjeta ${saved.code} guardada y sincronizada con la factura ${invoiceSyncResult.invoiceNumber}${statusTxt}.`
         );
       } else {
         showFeedback(
@@ -1141,6 +1143,7 @@ export default function GiftCardManager({
       return saved;
     } catch (err) {
       console.warn('Error saving gift card:', err);
+      showFeedback('Error al guardar la tarjeta regalo. Inténtalo de nuevo.', 'info');
       return null;
     } finally {
       setIsSaving(false);
@@ -1371,7 +1374,15 @@ export default function GiftCardManager({
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-primary text-white text-xs font-semibold hover:bg-[#824B32] transition-colors cursor-pointer whitespace-nowrap disabled:opacity-60"
           >
             {isSaving ? <RefreshCw size={14} className="animate-spin" /> : <Check size={14} />}
-            <span>{editingId ? 'Guardar cambios' : 'Guardar y facturar'}</span>
+            <span>
+              {editingId
+                ? 'Guardar cambios'
+                : !syncWithBilling
+                  ? 'Guardar tarjeta'
+                  : paymentStatus === 'pending'
+                    ? 'Guardar (factura pendiente)'
+                    : 'Guardar y facturar'}
+            </span>
           </button>
         </div>
       </div>
@@ -1710,49 +1721,56 @@ export default function GiftCardManager({
             </div>
 
             {syncWithBilling && (
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 mb-1">
-                    Pago
-                  </label>
-                  <select
-                    value={paymentMethod}
-                    onChange={e => setPaymentMethod(e.target.value as 'card' | 'cash' | 'transfer')}
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-black/10 bg-[#fdfdfb] text-xs font-medium text-gray-800 focus:outline-none focus:border-primary"
-                  >
-                    <option value="card">Tarjeta</option>
-                    <option value="cash">Efectivo</option>
-                    <option value="transfer">Transferencia</option>
-                  </select>
-                </div>
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div>
+                    <label className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 mb-1">
+                      Pago
+                    </label>
+                    <select
+                      value={paymentMethod}
+                      onChange={e => setPaymentMethod(e.target.value as 'card' | 'cash' | 'transfer')}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-black/10 bg-[#fdfdfb] text-xs font-medium text-gray-800 focus:outline-none focus:border-primary"
+                    >
+                      <option value="card">Tarjeta</option>
+                      <option value="cash">Efectivo</option>
+                      <option value="transfer">Transferencia</option>
+                    </select>
+                  </div>
 
-                <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 mb-1">
-                    Estado
-                  </label>
-                  <select
-                    value={paymentStatus}
-                    onChange={e => setPaymentStatus(e.target.value as 'paid' | 'pending')}
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-black/10 bg-[#fdfdfb] text-xs font-medium text-gray-800 focus:outline-none focus:border-primary"
-                  >
-                    <option value="paid">Pagada</option>
-                    <option value="pending">Pendiente</option>
-                  </select>
-                </div>
+                  <div>
+                    <label className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 mb-1">
+                      Estado
+                    </label>
+                    <select
+                      value={paymentStatus}
+                      onChange={e => setPaymentStatus(e.target.value as 'paid' | 'pending')}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-black/10 bg-[#fdfdfb] text-xs font-medium text-gray-800 focus:outline-none focus:border-primary"
+                    >
+                      <option value="paid">Pagada</option>
+                      <option value="pending">Pendiente</option>
+                    </select>
+                  </div>
 
-                <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 mb-1">
-                    Fecha cobro
-                  </label>
-                  <input
-                    type="date"
-                    disabled={paymentStatus === 'pending'}
-                    value={paymentStatus === 'pending' ? '' : paymentDate}
-                    onChange={e => setPaymentDate(e.target.value)}
-                    className="w-full px-2 py-1.5 rounded-lg border border-black/10 bg-[#fdfdfb] text-xs font-mono tabular-nums text-gray-800 disabled:opacity-40 focus:outline-none focus:border-primary"
-                  />
+                  <div>
+                    <label className="block text-[10px] font-semibold uppercase tracking-wider text-gray-400 mb-1">
+                      Fecha cobro
+                    </label>
+                    <input
+                      type="date"
+                      disabled={paymentStatus === 'pending'}
+                      value={paymentStatus === 'pending' ? '' : paymentDate}
+                      onChange={e => setPaymentDate(e.target.value)}
+                      className="w-full px-2 py-1.5 rounded-lg border border-black/10 bg-[#fdfdfb] text-xs font-mono tabular-nums text-gray-800 disabled:opacity-40 focus:outline-none focus:border-primary"
+                    />
+                  </div>
                 </div>
-              </div>
+                {paymentStatus === 'pending' && (
+                  <p className="text-[11px] text-amber-700 bg-amber-50/80 border border-amber-200/80 rounded-lg px-2.5 py-1.5">
+                    Aparecerá en Facturación como <strong>Pendiente</strong> y no se sumará a las facturas pagadas hasta que confirmes el cobro.
+                  </p>
+                )}
+              </>
             )}
           </div>
         </section>

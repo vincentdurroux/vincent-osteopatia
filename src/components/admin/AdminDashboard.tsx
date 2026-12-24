@@ -4096,11 +4096,13 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
     return invDate.getMonth() === now.getMonth() && invDate.getFullYear() === now.getFullYear();
   });
   
-  const totalRevenueThisMonth = currentMonthInvoices.reduce((sum, item) => sum + item.amount, 0);
+  const currentMonthPaidInvoices = currentMonthInvoices.filter(inv => inv.status === 'paid');
+  
+  const totalRevenueThisMonth = currentMonthPaidInvoices.reduce((sum, item) => sum + item.amount, 0);
   
   const totalSessionsThisMonth = currentMonthInvoices.length;
 
-  // CHARTS DATA PROCESSING (Monthly grouping)
+  // CHARTS DATA PROCESSING (Monthly grouping — paid invoices only for revenue)
   const getRevenueChartData = () => {
     const months = ['Jan', 'Féb', 'Mar', 'Avr', 'Mai', 'Jun', 'Jul', 'Aoû', 'Sep', 'Oct', 'Nov', 'Déc'];
     const currentYear = new Date().getFullYear();
@@ -4114,6 +4116,7 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
     }));
     
     invoices.forEach(inv => {
+      if (inv.status !== 'paid') return;
       const date = new Date(inv.date);
       if (date.getFullYear() === currentYear) {
         const monthIndex = date.getMonth();
@@ -8342,24 +8345,24 @@ export default function AdminDashboard({ onClose }: AdminDashboardProps) {
                         <p className="text-[10px] text-gray-400 uppercase">
                           {lang === 'fr' ? 'Carte' : lang === 'es' ? 'Tarjeta' : 'Card'}
                         </p>
-                        <p className="font-bold text-gray-700 mt-1">{invoices.filter(i => i.paymentMethod === 'card').reduce((sum, item) => sum + item.amount, 0)} €</p>
+                        <p className="font-bold text-gray-700 mt-1">{invoices.filter(i => i.status === 'paid' && i.paymentMethod === 'card').reduce((sum, item) => sum + item.amount, 0)} €</p>
                       </div>
                       <div>
                         <p className="text-[10px] text-gray-400 uppercase">
                           {lang === 'fr' ? 'Espèces' : lang === 'es' ? 'Efectivo' : 'Cash'}
                         </p>
-                        <p className="font-bold text-gray-700 mt-1">{invoices.filter(i => i.paymentMethod === 'cash').reduce((sum, item) => sum + item.amount, 0)} €</p>
+                        <p className="font-bold text-gray-700 mt-1">{invoices.filter(i => i.status === 'paid' && i.paymentMethod === 'cash').reduce((sum, item) => sum + item.amount, 0)} €</p>
                       </div>
                       <div>
                         <p className="text-[10px] text-gray-400 uppercase">
                           {lang === 'fr' ? 'Virement' : lang === 'es' ? 'Transf.' : 'Transfer'}
                         </p>
-                        <p className="font-bold text-gray-700 mt-1">{invoices.filter(i => i.paymentMethod === 'transfer').reduce((sum, item) => sum + item.amount, 0)} €</p>
+                        <p className="font-bold text-gray-700 mt-1">{invoices.filter(i => i.status === 'paid' && i.paymentMethod === 'transfer').reduce((sum, item) => sum + item.amount, 0)} €</p>
                       </div>
-                      {invoices.some(i => i.paymentMethod === 'gift_card') && (
+                      {invoices.some(i => i.status === 'paid' && i.paymentMethod === 'gift_card') && (
                         <div>
                           <p className="text-[10px] text-gray-400 uppercase">Tarjeta regalo</p>
-                          <p className="font-bold text-primary mt-1">{invoices.filter(i => i.paymentMethod === 'gift_card').reduce((sum, item) => sum + item.amount, 0)} €</p>
+                          <p className="font-bold text-primary mt-1">{invoices.filter(i => i.status === 'paid' && i.paymentMethod === 'gift_card').reduce((sum, item) => sum + item.amount, 0)} €</p>
                         </div>
                       )}
                     </div>

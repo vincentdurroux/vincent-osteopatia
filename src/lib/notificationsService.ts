@@ -539,7 +539,7 @@ export async function getTodayAppointmentsFromSupabase(opts: {
     const appointments: TelegramPreviewResponse['appointments'] = [];
 
     for (const row of eventsData) {
-      if (row.id === SYS_CONFIG_EVENT_ID || row.summary === SYS_CONFIG_SUMMARY) continue;
+      if (row.id === SYS_CONFIG_EVENT_ID || row.summary === SYS_CONFIG_SUMMARY || String(row.summary || '').startsWith('__SYS_')) continue;
 
       const startRaw = row.start || row.start_time || row.startTime || '';
       const endRaw = row.end || row.end_time || row.endTime || '';
