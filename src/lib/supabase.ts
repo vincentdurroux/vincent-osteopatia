@@ -702,6 +702,13 @@ function findMatchingKey(payload: Record<string, any>, col: string): string | nu
 }
 
 /**
+ * Formats a sequential invoice number as FAC-YYYY-0001 (4-digit zero-padded).
+ */
+function formatSequentialInvoiceNumber(year: number, seq: number): string {
+  return `FAC-${year}-${String(seq).padStart(4, '0')}`;
+}
+
+/**
  * Executes an insert or upsert operation with automated self-healing retry.
  * If Supabase complains about non-existent columns in the table, it removes the missing column
  * and retries automatically until successful.
@@ -816,23 +823,27 @@ async function executeResilientInsert(
 
           // 6. Duplicate key / primary key violation
           if (fullMsg.includes('duplicate key') || res.error.code === '23505') {
-            // If invoice number collision: query actual max from DB to guarantee a non-colliding next invoice number
+            // If invoice number collision: query actual max for this year from DB to guarantee the next sequential number
             if (table === 'invoices' && (fullMsg.includes('invoiceNumber') || fullMsg.includes('invoice_number') || fullMsg.includes('invoices_invoiceNumber_key') || fullMsg.includes('invoices_invoice_number_key'))) {
-              let maxNum = 100;
+              const rawNum = String(currentPayload.invoiceNumber || currentPayload.invoice_number || '').trim();
+              const yearMatch = rawNum.match(/^FAC-(\d{4})-/i);
+              const year = yearMatch ? parseInt(yearMatch[1], 10) : new Date().getFullYear();
+              const yearPattern = new RegExp(`^FAC-${year}-(\\d+)$`, 'i');
+              let maxNum = 0;
               try {
                 const { data: dbInvs } = await supabase.from('invoices').select('invoiceNumber, invoice_number');
                 for (const r of dbInvs || []) {
-                  const m = String(r.invoiceNumber || r.invoice_number || '').match(/\d+$/);
+                  const candidate = String(r.invoiceNumber || r.invoice_number || '').trim();
+                  const m = candidate.match(yearPattern);
                   if (m) {
-                    const val = parseInt(m[0], 10);
+                    const val = parseInt(m[1], 10);
                     if (val > maxNum) maxNum = val;
                   }
                 }
               } catch {}
-              const rawNum = currentPayload.invoiceNumber || currentPayload.invoice_number || '';
-              const match = String(rawNum).match(/\d+$/);
-              const curVal = match ? parseInt(match[0], 10) : 100;
-              const nextVal = `FAC-${new Date().getFullYear()}-${Math.max(maxNum + 1, curVal + 1)}`;
+              const curMatch = rawNum.match(yearPattern);
+              const curVal = curMatch ? parseInt(curMatch[1], 10) : 0;
+              const nextVal = formatSequentialInvoiceNumber(year, Math.max(maxNum + 1, curVal + 1));
               console.warn(`[Supabase Auto-Heal] Invoice number collision on ${rawNum}. Retrying with ${nextVal}`);
               currentPayload.invoiceNumber = nextVal;
               currentPayload.invoice_number = nextVal;
@@ -2284,20 +2295,20 @@ export const api = {
   // ==========================================
   // INVOICES & BILLING
   // ==========================================
-  async getNextInvoiceNumber(): Promise<string> {
-    const year = new Date().getFullYear();
-    let maxNum = 100;
+  async getNextInvoiceNumber(yearOverride?: number): Promise<string> {
+    const year = yearOverride || new Date().getFullYear();
+    const yearPattern = new RegExp(`^FAC-${year}-(\\d+)$`, 'i');
+    let maxNum = 0;
 
-    // 1. Inspect Supabase invoices first to ensure no collision with existing remote records
+    // 1. Inspect Supabase invoices for this year to ensure strict sequential numbering starting at FAC-YYYY-0001
     if (isSupabaseConfigured && supabase) {
       try {
         const { data } = await supabase.from('invoices').select('invoiceNumber, invoice_number');
         for (const row of data || []) {
           const raw = String(row.invoiceNumber || row.invoice_number || '').trim();
-          if (!/^FAC-\d{4}-\d+$/i.test(raw)) continue;
-          const match = raw.match(/\d+$/);
+          const match = raw.match(yearPattern);
           if (match) {
-            const num = parseInt(match[0], 10);
+            const num = parseInt(match[1], 10);
             if (num > maxNum) maxNum = num;
           }
         }
@@ -2306,19 +2317,18 @@ export const api = {
       }
     }
 
-    // 2. Inspect local invoices
+    // 2. Inspect local invoices for this year
     const localInvoices = loadLocal('invoices', []);
     for (const inv of localInvoices) {
       const raw = String(inv.invoiceNumber || '').trim();
-      if (!/^FAC-\d{4}-\d+$/i.test(raw)) continue;
-      const match = raw.match(/\d+$/);
+      const match = raw.match(yearPattern);
       if (match) {
-        const num = parseInt(match[0], 10);
+        const num = parseInt(match[1], 10);
         if (num > maxNum) maxNum = num;
       }
     }
 
-    return `FAC-${year}-${maxNum + 1}`;
+    return formatSequentialInvoiceNumber(year, maxNum + 1);
   },
 
   async getInvoices(): Promise<Invoice[]> {
@@ -2372,10 +2382,11 @@ export const api = {
     // A redemption is ONLY when amount is 0 (session deducted without payment)
     // When a bono is purchased (amount 160 € or 250 €), it has payment and MUST receive a real invoiceNumber
     const isRedemption = Boolean(isZeroAmount && (invoice.isBonoRedemption || invoice.paymentMethod === 'not_applicable' || (invoice.discountType === 'bono' && isZeroAmount)));
-    const nextInvoiceNum = isRedemption ? (invoice.invoiceNumber || '') : (invoice.invoiceNumber || await this.getNextInvoiceNumber());
-    const invoiceId = invoice.id || crypto.randomUUID();
-
     const normalizedDate = invoice.date ? String(invoice.date).split('T')[0] : new Date().toISOString().split('T')[0];
+    const yearMatch = normalizedDate.match(/^(\d{4})/);
+    const invoiceYear = yearMatch ? parseInt(yearMatch[1], 10) : new Date().getFullYear();
+    const nextInvoiceNum = isRedemption ? (invoice.invoiceNumber || '') : (invoice.invoiceNumber || await this.getNextInvoiceNumber(invoiceYear));
+    const invoiceId = invoice.id || crypto.randomUUID();
     const normalizedPaymentDate =
       invoice.status === 'pending'
         ? undefined
